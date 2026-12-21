@@ -389,7 +389,7 @@ def test_results_changing_during_generation_yield_a_conflict_not_a_mixed_file(
     seeded = _seed(client, REVIEWED)
     fingerprints = iter(["before", "after"])
     monkeypatch.setattr(
-        export_files, "_content_fingerprint", lambda session, run_ids, revision: next(fingerprints)
+        export_files, "_content_fingerprint", lambda session, batch_id, run_ids, revision: next(fingerprints)
     )
 
     response = _download(client, seeded, "json")
@@ -453,6 +453,35 @@ def test_the_fingerprint_moves_when_a_score_is_edited(client):
         session.commit()
         assert select_current_results(session, batch).revision == seeded.revision
         assert export_files._current_fingerprint(session, batch, context.run_ids) != before
+
+
+def test_a_blocking_task_resolved_right_after_the_precheck_is_a_conflict(client, monkeypatch):
+    """「是否完整」来自预检，总分印不印来自之后的读取：两步之间处理掉阻塞任务，
+    文件就会一边写着未完成、一边印出总分。指纹先于预检取，生成后的复查才看得见。
+    """
+
+    seeded = _seed(client, [{"student_id": "1", "status": "scored", "total": 77, "blocking": True}])
+    real_precheck = export_files.build_export_precheck
+
+    def precheck_then_resolve(session, batch):
+        result = real_precheck(session, batch)
+        with client.session_factory() as other:
+            task = other.scalars(
+                select(models.ManualReviewTask).where(
+                    models.ManualReviewTask.scoring_run_id == seeded.runs[0]
+                )
+            ).one()
+            task.status = "resolved"
+            other.commit()
+        return result
+
+    monkeypatch.setattr(export_files, "build_export_precheck", precheck_then_resolve)
+
+    response = _download(client, seeded, "json")
+
+    assert response.status_code == 409, response.text
+    assert "有变化" in response.json()["detail"]
+    assert _events(client, seeded.batch) == []
 
 
 def test_the_fingerprint_moves_when_a_blocking_task_is_resolved(client):
@@ -543,13 +572,56 @@ def test_a_download_from_the_preview_is_bound_to_what_was_previewed(client):
     assert malformed.status_code == 422
 
 
+def test_review_notes_and_material_edits_after_the_preview_are_noticed(client):
+    """整体复核可以只追加一条复核意见、不动分数；材料信息可以单独修改。两者都会写进
+    文件（复核意见与复核人、学号姓名题目），从预览里下载时都要看得出来。
+    """
+
+    seeded = _seed(client, REVIEWED)
+    url = "/api/batches/%s/exports/html_report" % seeded.batch
+
+    def preview():
+        shown = client.get("/api/batches/%s/exports/html_report/preview" % seeded.batch).json()
+        return {
+            "result_revision": shown["result_revision"],
+            "content_fingerprint": shown["content_fingerprint"],
+        }
+
+    bound = preview()
+    # 内容没变：照常下载（顺带建好开发用户，下面的复核日志要引用它）。
+    assert client.post(url, json=bound).status_code == 200
+
+    with client.session_factory() as session:
+        session.add(
+            models.ReviewLog(
+                scoring_run_id=seeded.runs[0],
+                reviewer_id=settings.DEFAULT_DEV_USER_ID,
+                before_score=88,
+                after_score=88,
+                reason="复核意见：结论成立",
+            )
+        )
+        session.commit()
+    noted = client.post(url, json=bound)
+    assert noted.status_code == 409
+    assert "重新预览" in noted.json()["detail"]
+
+    bound = preview()
+    assert client.post(url, json=bound).status_code == 200
+    renamed = client.patch("/api/papers/%s" % seeded.papers[0], json={"student_name": "王五（更正）"})
+    assert renamed.status_code == 200, renamed.text
+    edited = client.post(url, json=bound)
+    assert edited.status_code == 409
+    assert "重新预览" in edited.json()["detail"]
+
+
 def test_results_changing_while_previewing_yield_a_conflict(client, monkeypatch):
     """预览带回去的指纹要能代表显示的内容：生成预览期间有变化，同样不给。"""
 
     seeded = _seed(client, REVIEWED)
     fingerprints = iter(["before", "after"])
     monkeypatch.setattr(
-        export_files, "_content_fingerprint", lambda session, run_ids, revision: next(fingerprints)
+        export_files, "_content_fingerprint", lambda session, batch_id, run_ids, revision: next(fingerprints)
     )
 
     response = client.get("/api/batches/%s/exports/json/preview" % seeded.batch)

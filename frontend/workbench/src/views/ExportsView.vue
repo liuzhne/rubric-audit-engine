@@ -113,16 +113,28 @@ const STATUS_LABEL = {
   failed: "失败",
 };
 
+/**
+ * 每次加载加一。加载可能来自预览、下载之后的刷新，慢的那次回来时用户也许已经换了
+ * 任务或又刷新了一次：序号或任务对不上就丢掉，迟到的旧数据不能盖住当前任务的。
+ */
+let loadSeq = 0;
+
 async function load(id) {
+  const seq = ++loadSeq;
   if (!id) {
     precheck.value = null;
     history.value = [];
     return;
   }
+  const current = () => seq === loadSeq && selected.value === id;
   try {
-    precheck.value = await api.get(`/batches/${id}/export-precheck`);
-    history.value = (await api.get(`/batches/${id}/export-history`)).entries;
+    const nextPrecheck = await api.get(`/batches/${id}/export-precheck`);
+    const nextHistory = (await api.get(`/batches/${id}/export-history`)).entries;
+    if (!current()) return;
+    precheck.value = nextPrecheck;
+    history.value = nextHistory;
   } catch (err) {
+    if (!current()) return;
     if (!(err instanceof StaleContextError)) error.value = err?.message || "加载失败";
   }
 }
@@ -173,6 +185,9 @@ function closePreview() {
   preview.value = null;
 }
 
+/** 每次下载加一：收尾之后还有等待（重新预览、刷新），旧的这次不能再改新下载的状态。 */
+let downloadSeq = 0;
+
 /**
  * @param {object} channel
  * @param {boolean} [fromPreview] 是不是在预览弹窗里点的下载。
@@ -187,9 +202,11 @@ async function onDownload(channel, fromPreview = false) {
   const body = shown
     ? { result_revision: shown.result_revision, content_fingerprint: shown.content_fingerprint }
     : { result_revision: precheck.value.result_revision };
+  const seq = ++downloadSeq;
   downloading.value = channel.key;
   error.value = null;
   notice.value = null;
+  let changed = false;
   try {
     const { blob, fileName } = await api.download(
       `/batches/${batchId}/exports/${channel.key}`,
@@ -201,18 +218,19 @@ async function onDownload(channel, fromPreview = false) {
     notice.value = `已生成「${name}」，浏览器开始下载。`;
     closePreview();
   } catch (err) {
-    downloading.value = null;
+    if (seq === downloadSeq) downloading.value = null;
     // 切换了组织：旧任务的结果不能再往新组织的界面里刷。
     if (err instanceof StaleContextError) return;
-    if (shown && preview.value && err instanceof ApiError && err.status === 409) {
-      // 内容在预览之后变了：按最新结果重新生成预览，让用户看过新内容再下载。
-      await onPreview(channel, CHANGED_NOTE);
-    } else {
+    // 内容在预览之后变了：稍后按最新结果重新生成预览，让用户看过新内容再下载。
+    if (shown && preview.value && err instanceof ApiError && err.status === 409) changed = true;
+    else {
       error.value = failureText(err, "导出失败");
       if (preview.value) preview.value = { ...preview.value, error: error.value };
     }
   }
-  downloading.value = null;
+  // 先收尾、再等待：重新预览和刷新期间用户可能已经发起了新的下载。
+  if (seq === downloadSeq) downloading.value = null;
+  if (changed) await onPreview(channel, CHANGED_NOTE);
   // 成功、失败、结果已更新都要刷新：历史要出现这一条，预检要拿到新的结果版本。
   if (selected.value === batchId) await load(batchId);
 }

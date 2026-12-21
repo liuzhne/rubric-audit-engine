@@ -90,6 +90,12 @@ async function mountView() {
   return wrapper;
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 function card(wrapper, key) {
   return wrapper.get(`[data-channel="${key}"]`);
 }
@@ -278,6 +284,72 @@ describe("预览", () => {
     await button(card(wrapper, "json"), "下载").trigger("click");
     await flushPromises();
     expect(api.download.mock.calls[0][1]).toStrictEqual({ result_revision: NEWER });
+    wrapper.unmount();
+  });
+
+  it("重新预览还没回来时又发起了新的下载：旧流程收尾不清掉新下载的进行中状态", async () => {
+    const base = api.get.getMockImplementation();
+    const regenerated = deferred();
+    let previews = 0;
+    api.get.mockImplementation(async (path) => {
+      if (path === "/batches/b1/exports/html_report/preview" && ++previews === 2) return regenerated.promise;
+      return base(path);
+    });
+    api.download
+      .mockRejectedValueOnce(new ApiError(409, "预览之后评分结果有变化，请重新预览后再下载。"))
+      .mockReturnValueOnce(deferred().promise);
+    const wrapper = await mountView();
+
+    await button(card(wrapper, "html_report"), "预览").trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-test="preview-download"]').trigger("click");
+    await flushPromises();
+    // 重新生成的预览还在路上：用户关掉弹窗，在列表里下载结构化数据。
+    await button(wrapper.get('[role="dialog"]'), "关闭").trigger("click");
+    await button(card(wrapper, "json"), "下载").trigger("click");
+    await flushPromises();
+    expect(button(card(wrapper, "json"), "正在生成…").attributes("disabled")).toBeDefined();
+
+    regenerated.resolve(await base("/batches/b1/exports/html_report/preview"));
+    await flushPromises();
+
+    // 旧的那次走完了，新的下载仍在进行，按钮不能放开（否则能同时发起两份）。
+    expect(button(card(wrapper, "json"), "正在生成…").attributes("disabled")).toBeDefined();
+    wrapper.unmount();
+  });
+
+  it("慢的刷新回来时已经换了任务：不覆盖新任务的预检与历史", async () => {
+    const base = api.get.getMockImplementation();
+    const slow = deferred();
+    let b1Prechecks = 0;
+    api.get.mockImplementation(async (path) => {
+      if (path === "/batches") {
+        return [
+          { id: "b1", name: "2026 届论文", status: "reviewed" },
+          { id: "b2", name: "另一批", status: "reviewed" },
+        ];
+      }
+      if (path === "/batches/b1/export-precheck" && ++b1Prechecks === 2) return slow.promise;
+      if (path === "/batches/b2/export-precheck") return precheck({ batch_id: "b2" });
+      if (path === "/batches/b2/export-history") return { entries: [] };
+      return base(path);
+    });
+    api.download.mockResolvedValue({ blob: new Blob(["x"]), fileName: "报告.html" });
+    const wrapper = await mountView();
+
+    // 下载完成后刷新 b1，这次刷新很慢；还没回来，用户换到 b2。
+    await button(card(wrapper, "html_report"), "下载").trigger("click");
+    await flushPromises();
+    await wrapper.get("select").setValue("b2");
+    await flushPromises();
+    slow.resolve(precheck({
+      can_export_final: false,
+      blocking: [{ code: "pending_review", message: "b1 仍有 3 项给分未经人工确认。" }],
+    }));
+    await flushPromises();
+
+    expect(wrapper.text()).not.toContain("b1 仍有 3 项给分未经人工确认。");
+    expect(button(card(wrapper, "xlsx"), "下载").attributes("disabled")).toBeUndefined();
     wrapper.unmount();
   });
 

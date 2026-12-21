@@ -18,8 +18,8 @@
 - **文件与预览共用同一份数据**：预览看到的就是下载得到的。预览不记导出事件——数据
   没有离开系统——但与下载同一角色门槛，否则预览就成了绕开门槛拿报告的路。
 - **从预览里下载，绑定预览那一版内容**：预览带回内容指纹，下载时带上它；之后有人
-  改分、处理复核任务，指纹对不上就返回冲突，要求重新预览，不交出一份和预览不一样
-  的文件。
+  改分、处理复核任务、追加复核意见、改材料信息，指纹对不上就返回冲突，要求重新
+  预览，不交出一份和预览不一样的文件。
 - **阻塞项总分不成立**：有未解决阻塞任务的材料，报告与结构化数据里的最终总分、等级
   都留空（计划 §5-F「保持空总分并标注未完成」），结构化数据另列出这些 run。
 """
@@ -40,8 +40,10 @@ import re
 from sqlalchemy import select
 
 from backend.app.db.models import ExportEvent
+from backend.app.db.models import GradingBatch
 from backend.app.db.models import ManualReviewTask
 from backend.app.db.models import Paper
+from backend.app.db.models import ReviewLog
 from backend.app.db.models import ScoreItem
 from backend.app.db.models import ScoringRun
 from backend.app.services.batches.exports import build_export_precheck
@@ -124,24 +126,25 @@ class _Context:
 
 def _context(session, batch, *, fingerprint=False):
     selection = select_current_results(session, batch)
-    precheck = build_export_precheck(session, batch)
-    if precheck["result_revision"] != selection.revision:
-        # 两次读取之间有人重评：这一刻的结果集合本身就不确定。
-        raise ExportConflict("批次结果正在变化，请稍后重试。")
     valid_run_ids = tuple(
         run_id
         for paper_id, run_id in selection.runs.items()
         if selection.run_statuses.get(paper_id) in SCORED_STATUSES
     )
-    # 指纹要在加载实体**之前**取：文件内容来自下面加载的实体，加载之后才取，
-    # 两步之间的改分就落在两次指纹都看不见的地方。结果版本用**选中这组 run 时**
-    # 的那一版，不再现读：现读的话，选中之后、取指纹之前落地的重评会被算进「之前」，
-    # 生成后的复查也就看不出这批 run 已经被替换。
+    # 指纹要在读预检、加载实体**之前**取：文件里的「是否完整」「未完成原因」来自
+    # 预检，其余内容来自下面加载的实体。哪一步先读、指纹后取，两步之间的变化（确认
+    # 一项给分、处理一个阻塞任务）就落在两次指纹都看不见的地方，文件会自相矛盾。
+    # 结果版本用**选中这组 run 时**的那一版，不再现读：现读的话，选中之后落地的
+    # 重评会被算进「之前」，生成后的复查也就看不出这批 run 已经被替换。
     before = (
-        _content_fingerprint(session, valid_run_ids, selection.revision)
+        _content_fingerprint(session, batch.id, valid_run_ids, selection.revision)
         if fingerprint
         else None
     )
+    precheck = build_export_precheck(session, batch)
+    if precheck["result_revision"] != selection.revision:
+        # 两次读取之间有人重评：这一刻的结果集合本身就不确定。
+        raise ExportConflict("批次结果正在变化，请稍后重试。")
     runs = load_runs_for_export(session, list(valid_run_ids))
     runs.sort(key=_paper_order)
     missing = tuple(
@@ -170,26 +173,56 @@ def _require_gate(channel, context):
         raise ExportBlocked(item["message"] for item in context.precheck["blocking"])
 
 
-def _content_fingerprint(session, run_ids, revision):
-    """决定文件内容的那几样东西的摘要：结果版本、各 run 的状态与总分、各评分项的
-    修订号与确认状态、各复核任务的状态（阻塞任务决定总分印不印、文件标不标未完成）。
+def _content_fingerprint(session, batch_id, run_ids, revision):
+    """文件内容所依据的数据的摘要。
+
+    覆盖评分之后在工作台里还会改动、又会写进文件的东西：结果版本；任务名称与状态；
+    每份材料写进文件的身份信息（学号、姓名、题目、院系、专业、文件名；前五项
+    ``PATCH /papers/{id}`` 改得动，导师不写进文件、不取）；各 run 的状态、总分与等级；各评分项的修订号、确认状态
+    与最终分；各复核任务的状态（阻塞任务决定总分印不印、文件标不标未完成）；复核
+    日志（整体复核可以只追加一条日志、不动分数，报告、结构化数据与成绩单都会写出
+    复核意见与复核人）。
 
     ``revision`` 由调用方给：生成前用选中这组 run 时的版本，生成后用现读的版本
     （见 ``_current_fingerprint``），两者不同就说明中途有重评。
 
     只取列、不取实体：会话里已经加载过的对象不会因为再查一次而刷新，取实体会读到
-    旧值，指纹也就失去意义。run 被删掉同样会让指纹变化（少了一行）。
+    旧值，指纹也就失去意义。run、材料被删掉同样会让指纹变化（少了一行）。
     """
 
     run_ids = list(run_ids)
     parts = [revision]
+    for row in session.execute(
+        select(GradingBatch.name, GradingBatch.status).where(GradingBatch.id == batch_id)
+    ):
+        parts.append("batch:" + json.dumps(list(row), ensure_ascii=False))
+    for row in session.execute(
+        select(
+            Paper.id,
+            Paper.student_id,
+            Paper.student_name,
+            Paper.title,
+            Paper.department,
+            Paper.major,
+            Paper.file_name,
+        )
+        .where(Paper.batch_id == batch_id)
+        .order_by(Paper.id)
+    ):
+        # 姓名、题目里可能有分隔符，按 JSON 写，两份不同的信息不会拼成同一串。
+        parts.append("paper:" + json.dumps(list(row), ensure_ascii=False))
     if run_ids:
         for row in session.execute(
-            select(ScoringRun.id, ScoringRun.status, ScoringRun.final_total_score)
+            select(
+                ScoringRun.id,
+                ScoringRun.status,
+                ScoringRun.final_total_score,
+                ScoringRun.grade,
+            )
             .where(ScoringRun.id.in_(run_ids))
             .order_by(ScoringRun.id)
         ):
-            parts.append("run:%s:%s:%s" % tuple(row))
+            parts.append("run:%s:%s:%s:%s" % tuple(row))
         for row in session.execute(
             select(
                 ScoreItem.id,
@@ -207,13 +240,22 @@ def _content_fingerprint(session, run_ids, revision):
             .order_by(ManualReviewTask.id)
         ):
             parts.append("task:%s:%s" % tuple(row))
+        # 复核日志只追加、不改写：取编号就够看出多了一条。
+        for (log_id,) in session.execute(
+            select(ReviewLog.id)
+            .where(ReviewLog.scoring_run_id.in_(run_ids))
+            .order_by(ReviewLog.id)
+        ):
+            parts.append("log:%s" % log_id)
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
 def _current_fingerprint(session, batch, run_ids):
     """生成之后的复查：结果版本现读。选中之后有重评，这里就与生成前的指纹不同。"""
 
-    return _content_fingerprint(session, run_ids, select_current_results(session, batch).revision)
+    return _content_fingerprint(
+        session, batch.id, run_ids, select_current_results(session, batch).revision
+    )
 
 
 # ---------------------------------------------------------------- 三种内容
