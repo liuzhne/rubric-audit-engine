@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  api, contractIsStale, parseEvents, postStream, reloadIfStale, request, resetContext, resetContractGuard, ApiError,
-  StaleContextError, StreamInterruptedError,
+  api, contractIsStale, fileNameFromDisposition, parseEvents, postStream, reloadIfStale, request, resetContext,
+  resetContractGuard, ApiError, StaleContextError, StreamInterruptedError,
 } from "./client.js";
 import { API_CONTRACT_HEADER, API_CONTRACT_VERSION } from "./contract.js";
 
@@ -287,5 +287,61 @@ describe("流式请求（评分助手的过程流式）", () => {
     const pending = postStream("/x", {});
     resetContext();
     await expect(pending).rejects.toBeInstanceOf(StaleContextError);
+  });
+});
+
+describe("文件下载（输出中心）", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    resetContractGuard();
+  });
+
+  it("中文文件名取 filename*，没有时退回 filename", () => {
+    const header =
+      "attachment; filename=\"batch-1-scores.xlsx\"; filename*=UTF-8''2026%20%E5%B1%8A_%E6%88%90%E7%BB%A9%E5%8D%95.xlsx";
+    expect(fileNameFromDisposition(header)).toBe("2026 届_成绩单.xlsx");
+    expect(fileNameFromDisposition('attachment; filename="report.html"')).toBe("report.html");
+    expect(fileNameFromDisposition("attachment; filename*=UTF-8''%E0%A4%A; filename=fallback.json")).toBe("fallback.json");
+    expect(fileNameFromDisposition(null)).toBeNull();
+  });
+
+  it("成功时返回 Blob 与文件名；请求是带 JSON 正文与组织头的 POST", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response("PK-binary", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "Content-Disposition": "attachment; filename=\"a.xlsx\"; filename*=UTF-8''%E6%88%90%E7%BB%A9%E5%8D%95.xlsx",
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await api.download("/batches/b1/exports/xlsx", { result_revision: "r" }, { organizationId: "org-a" });
+
+    expect(result.fileName).toBe("成绩单.xlsx");
+    // jsdom 的 Blob 没有 text()：只核对大小，内容由浏览器验收里真实下载的文件核对。
+    expect(result.blob.size).toBe("PK-binary".length);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/batches/b1/exports/xlsx");
+    expect(init.method).toBe("POST");
+    expect(init.headers["X-Organization-ID"]).toBe("org-a");
+    expect(JSON.parse(init.body)).toEqual({ result_revision: "r" });
+  });
+
+  it("失败时照常按 JSON 错误体抛 ApiError", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ detail: "批次结果已更新，请刷新后重试。" }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+
+    const failure = api.download("/batches/b1/exports/json", { result_revision: "r" });
+
+    await expect(failure).rejects.toMatchObject({ status: 409, detail: "批次结果已更新，请刷新后重试。" });
   });
 });

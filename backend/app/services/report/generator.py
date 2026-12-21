@@ -30,6 +30,20 @@ def generate_report(db: Session, run_id: str):
     if run.submission_id is not None:
         raise ValueError("submission scoring runs require run-export@2")
 
+    artifact, labels = report_artifact(db, run)
+    html = _render_html(artifact, labels=labels)
+    settings.reports_dir.mkdir(parents=True, exist_ok=True)
+    path = settings.reports_dir / ("scoring_report_%s.html" % run.id)  # 用已校验的 DB 值，杜绝路径穿越
+    path.write_text(html, encoding="utf-8")
+    return path
+
+
+def report_artifact(db: Session, run):
+    """一次评分的报告投影，以及它所属文档类型的标题与身份标签。
+
+    单份报告与批次合订本都从这里取，两边写出来的每一节因此完全一样。
+    """
+
     review_logs = db.scalars(select(ReviewLog).where(ReviewLog.scoring_run_id == run.id).order_by(ReviewLog.created_at)).all()
     # 标题与身份行按这次评分实际用的文档类型（旧评分没有记录，按论文）。
     profile = get_workbench_profile(run.business_profile_key or LEGACY_PROFILE_KEY)
@@ -40,11 +54,7 @@ def generate_report(db: Session, run_id: str):
         coherence_findings=_coherence_for(run),
         format_findings=getattr(run, "format_findings", None) or [],
     )
-    html = _render_html(artifact, labels=profile.report_labels)
-    settings.reports_dir.mkdir(parents=True, exist_ok=True)
-    path = settings.reports_dir / ("scoring_report_%s.html" % run.id)  # 用已校验的 DB 值，杜绝路径穿越
-    path.write_text(html, encoding="utf-8")
-    return path
+    return artifact, profile.report_labels
 
 
 def _section_summaries_for(paper):
@@ -68,35 +78,33 @@ def _render_section_summary(summaries):
     return "<table><tr><th>章节</th><th>段落数</th><th>字符数</th></tr>%s</table>" % rows
 
 
-def _render_html(artifact, labels=ThesisProfile.report_labels):
-    paper = artifact["paper"]
-    rubric = artifact["rubric"]
-    scores = artifact["scores"]
-    item_html = "\n".join(_render_item(item) for item in artifact["items"])
-    review_html = _render_review_logs(artifact["review_logs"])
-    coherence_html = _render_coherence(artifact["coherence_findings"])
-    summary_html = _render_section_summary(artifact["section_summaries"])
-    format_html = _render_format(artifact["format_findings"])
-    return """<!doctype html>
+#: 报告的版式。单份报告与批次合订本共用，合订本只在后面追加自己的几条。
+_REPORT_STYLE = """    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 40px; line-height: 1.6; color: #1f2933; }
+    h1, h2 { color: #102a43; }
+    .meta { background: #f5f7fa; padding: 16px; border-radius: 8px; }
+    .score { font-size: 24px; font-weight: 700; }
+    .item { border-top: 1px solid #d9e2ec; padding: 18px 0; }
+    table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+    th, td { border: 1px solid #d9e2ec; padding: 8px; text-align: left; vertical-align: top; }
+    th { background: #f5f7fa; }
+    blockquote { margin: 8px 0; padding: 8px 12px; background: #f8fafc; border-left: 4px solid #9fb3c8; }
+    .note { color: #627d98; font-size: 13px; margin-top: 8px; }
+"""
+
+_PAGE = """<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <title>{page_title}</title>
   <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 40px; line-height: 1.6; color: #1f2933; }}
-    h1, h2 {{ color: #102a43; }}
-    .meta {{ background: #f5f7fa; padding: 16px; border-radius: 8px; }}
-    .score {{ font-size: 24px; font-weight: 700; }}
-    .item {{ border-top: 1px solid #d9e2ec; padding: 18px 0; }}
-    table {{ border-collapse: collapse; width: 100%; margin-top: 12px; }}
-    th, td {{ border: 1px solid #d9e2ec; padding: 8px; text-align: left; vertical-align: top; }}
-    th {{ background: #f5f7fa; }}
-    blockquote {{ margin: 8px 0; padding: 8px 12px; background: #f8fafc; border-left: 4px solid #9fb3c8; }}
-    .note {{ color: #627d98; font-size: 13px; margin-top: 8px; }}
-  </style>
+{style}  </style>
 </head>
 <body>
-  <h1>{heading}</h1>
+{body}</body>
+</html>
+"""
+
+_REPORT_BODY = """  <h1>{heading}</h1>
   <div class="meta">
     <div><strong>{title_label}：</strong>{title}</div>
     <div><strong>{owner_label}：</strong>{owner}</div>
@@ -115,30 +123,56 @@ def _render_html(artifact, labels=ThesisProfile.report_labels):
   {format}
   <h2>人工复核记录</h2>
   {reviews}
-</body>
-</html>
-""".format(
+"""
+
+
+def _render_html(artifact, labels=ThesisProfile.report_labels):
+    return _PAGE.format(
         page_title=escape(labels["page_title"]),
-        heading=escape(labels["heading"]),
+        style=_REPORT_STYLE,
+        body=_render_report_body(artifact, labels),
+    )
+
+
+def _score_text(value):
+    """分数为空（总分尚未成立、该项被阻塞）时写「—」，不把 Python 的 None 印进报告。"""
+
+    return "—" if value is None else value
+
+
+def _owner_text(paper):
+    if "file_name" in paper:
+        return paper["file_name"] or ""
+    return "%s（%s）" % (paper["student_name"] or "", paper["student_id"] or "")
+
+
+def _render_report_body(artifact, labels, heading=None):
+    """一份材料的报告正文（不含页面外壳）。
+
+    ``heading`` 只给合订本用：合订本里每一节的标题换成「序号 · 谁的哪份材料」，
+    读者翻到哪一页都知道在看谁；单份报告保持原来的标题。
+    """
+
+    paper = artifact["paper"]
+    rubric = artifact["rubric"]
+    scores = artifact["scores"]
+    return _REPORT_BODY.format(
+        heading=escape(labels["heading"] if heading is None else heading),
         title_label=escape(labels["title"]),
         owner_label=escape(labels["owner"]),
         title=escape(paper["title"] or ""),
-        owner=escape(
-            paper["file_name"] or ""
-            if "file_name" in paper
-            else "%s（%s）" % (paper["student_name"] or "", paper["student_id"] or "")
-        ),
+        owner=escape(_owner_text(paper)),
         rubric=escape(rubric["name"]),
         version=escape(rubric["version"]),
-        final_total=scores["final_total"],
-        ai_total=scores["ai_total"],
+        final_total=_score_text(scores["final_total"]),
+        ai_total=_score_text(scores["ai_total"]),
         grade=escape(scores["grade"]),
         need_review="是" if scores["need_manual_review"] else "否",
-        items=item_html,
-        summary=summary_html,
-        coherence=coherence_html,
-        format=format_html,
-        reviews=review_html,
+        items="\n".join(_render_item(item) for item in artifact["items"]),
+        summary=_render_section_summary(artifact["section_summaries"]),
+        coherence=_render_coherence(artifact["coherence_findings"]),
+        format=_render_format(artifact["format_findings"]),
+        reviews=_render_review_logs(artifact["review_logs"]),
     )
 
 
@@ -160,10 +194,10 @@ def _render_item(item):
 </section>
 """.format(
         name=escape(item["criterion_name"]),
-        final_score=item["final_score"],
-        max_score=item["max_score"],
-        ai_score=item["ai_score"],
-        confidence=item["confidence"],
+        final_score=_score_text(item["final_score"]),
+        max_score=_score_text(item["max_score"]),
+        ai_score=_score_text(item["ai_score"]),
+        confidence=_score_text(item["confidence"]),
         reason=escape(item["reason"]),
         deductions=escape(deductions),
         suggestion=escape(item["suggestion"]),
@@ -281,3 +315,120 @@ def _render_review_logs(review_logs):
   </tbody>
 </table>
 """.format(rows="\n".join(rows))
+
+
+#: 合订本在单份报告的版式之后追加的几条：每份材料另起一页，打印出来一份一叠。
+_BATCH_STYLE = """    .warning { background: #fff7e6; border: 1px solid #f0c36d; color: #7a4f01; padding: 12px 16px; border-radius: 8px; margin: 16px 0; }
+    .warning p { margin: 4px 0; }
+    .overview td.num, .overview th.num { text-align: right; white-space: nowrap; }
+    .paper { break-before: page; page-break-before: always; margin-top: 56px; }
+    @media print { body { margin: 16mm; } .paper { margin-top: 0; } a { color: inherit; text-decoration: none; } }
+"""
+
+_BATCH_BODY = """  <h1>{title}</h1>
+  <div class="meta">
+    <div><strong>评分标准：</strong>{rubrics}</div>
+    <div><strong>收入本报告：</strong>{count} 份材料{missing}</div>
+    <div><strong>生成时间：</strong>{generated_at}</div>
+    <div><strong>结果版本：</strong><code>{revision}</code></div>
+  </div>
+{warning}  <h2>总览</h2>
+  <table class="overview">
+    <thead><tr><th class="num">序号</th>{identity_headers}<th class="num">最终总分</th><th>等级</th><th>状态</th></tr></thead>
+    <tbody>
+{rows}
+    </tbody>
+  </table>
+{sections}"""
+
+
+def render_batch_report(
+    *,
+    batch_name,
+    generated_at,
+    revision,
+    identity_columns,
+    entries,
+    missing_count,
+    incomplete_reasons,
+):
+    """批次合订本：总览表 + 逐份报告。
+
+    ``entries`` 每项是 ``{"artifact", "labels", "status"}``，顺序即序号。
+    ``incomplete_reasons`` 非空时在开头写明复核尚未完成——审计导出允许在中间
+    状态生成，但不能让读者把它当成正式成绩。
+    """
+
+    rubrics = []
+    for entry in entries:
+        rubric = entry["artifact"]["rubric"]
+        text = "%s / %s" % (rubric["name"], rubric["version"])
+        if text not in rubrics:
+            rubrics.append(text)
+
+    warning = ""
+    if incomplete_reasons:
+        warning = (
+            '  <div class="warning">\n'
+            "    <p><strong>复核尚未完成，本报告不作为正式成绩。</strong></p>\n"
+            + "".join("    <p>%s</p>\n" % escape(reason) for reason in incomplete_reasons)
+            + "  </div>\n"
+        )
+
+    rows = []
+    sections = []
+    for index, entry in enumerate(entries, start=1):
+        artifact = entry["artifact"]
+        paper = artifact["paper"]
+        scores = artifact["scores"]
+        anchor = "paper-%d" % index
+        identity = "".join(
+            "<td>%s</td>" % escape(str(paper.get(key) or "")) for _, key in identity_columns
+        )
+        rows.append(
+            '      <tr><td class="num"><a href="#%s">%d</a></td>%s<td class="num">%s</td><td>%s</td><td>%s</td></tr>'
+            % (
+                anchor,
+                index,
+                identity,
+                escape(str(_score_text(scores["final_total"]))),
+                escape(scores["grade"] or ""),
+                escape(entry["status"]),
+            )
+        )
+        sections.append(
+            '  <section class="paper" id="%s">\n%s  </section>\n'
+            % (
+                anchor,
+                _render_report_body(
+                    artifact,
+                    entry["labels"],
+                    heading="%d · %s" % (index, _owner_text(paper) or paper.get("title") or ""),
+                ),
+            )
+        )
+
+    body = _BATCH_BODY.format(
+        title=escape("%s · 评审报告" % batch_name),
+        rubrics=escape("；".join(rubrics) or "—"),
+        count=len(entries),
+        missing=(
+            "（另有 %d 份材料没有有效评分结果，未收入）" % missing_count
+            if missing_count
+            else ""
+        ),
+        generated_at=escape(generated_at),
+        revision=escape(revision),
+        warning=warning,
+        identity_headers="".join(
+            "<th>%s</th>" % escape(header) for header, _ in identity_columns
+        ),
+        rows="\n".join(rows)
+        or '      <tr><td colspan="%d">没有可收入的评分结果。</td></tr>' % (len(identity_columns) + 4),
+        sections="".join(sections),
+    )
+    return _PAGE.format(
+        page_title=escape("%s · 评审报告" % batch_name),
+        style=_REPORT_STYLE + _BATCH_STYLE,
+        body=body,
+    )

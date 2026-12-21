@@ -128,10 +128,53 @@ export class StaleContextError extends Error {
 }
 
 /**
+ * 从 Content-Disposition 取文件名：优先 RFC 5987 的 `filename*`（中文名走这里），
+ * 其次 `filename`。都没有返回 null，由调用方给默认名。
+ * @param {string|null|undefined} header
+ * @returns {string|null}
+ */
+export function fileNameFromDisposition(header) {
+  if (!header) return null;
+  const extended = /filename\*\s*=\s*([^;]+)/i.exec(header);
+  if (extended) {
+    const value = extended[1].trim().replace(/^"(.*)"$/, "$1");
+    const encoded = value.replace(/^[\w-]+'[^']*'/, "");
+    try {
+      return decodeURIComponent(encoded);
+    } catch {
+      // 编码坏了就退回普通 filename，不让一个文件名挡住下载。
+    }
+  }
+  const plain = /filename\s*=\s*("([^"]*)"|[^;]+)/i.exec(header);
+  if (plain) return (plain[2] ?? plain[1]).trim() || null;
+  return null;
+}
+
+/**
+ * 把 Blob 存成文件：走浏览器自己的下载，不开新窗口。
+ * @param {Blob} blob
+ * @param {string} fileName
+ */
+export function saveBlob(blob, fileName) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  link.rel = "noopener";
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  // 立刻撤销，个别浏览器会拿到一个已失效的地址；留一拍再撤。
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
  * @param {string} path 以 / 开头的 API 路径（不含 /api 前缀）
  * @param {{method?: string, body?: unknown, formData?: FormData,
  *          organizationId?: string|null, signal?: AbortSignal,
- *          headers?: Record<string,string>}} [options]
+ *          headers?: Record<string,string>, responseType?: "json"|"file"}} [options]
+ *   `responseType: "file"`：成功时返回 `{blob, fileName}`，失败仍按 JSON 错误体抛 ApiError。
  */
 export async function request(path, options = {}) {
   const method = options.method || "GET";
@@ -184,6 +227,15 @@ export async function request(path, options = {}) {
   noteContract(response);
 
   if (response.status === 204) return null;
+
+  if (options.responseType === "file" && response.ok) {
+    const blob = await response.blob();
+    if (version !== contextVersion) throw new StaleContextError();
+    return {
+      blob,
+      fileName: fileNameFromDisposition(response.headers.get("Content-Disposition")),
+    };
+  }
 
   const text = await response.text();
   let payload = null;
@@ -342,4 +394,9 @@ export const api = {
   patch: (path, body, options) =>
     request(path, { ...options, method: "PATCH", body }),
   del: (path, options) => request(path, { ...options, method: "DELETE" }),
+  // 下载服务端生成的文件（输出中心）。用 fetch 而不是直接跳转：要带组织头、过契约
+  // 守卫，把 409（结果已更新、复核未清零）显示在页面上——跳转只会把用户带到一页
+  // JSON 错误。返回 {blob, fileName}，由调用方交给 saveBlob。
+  download: (path, body, options) =>
+    request(path, { ...options, method: "POST", body, responseType: "file" }),
 };

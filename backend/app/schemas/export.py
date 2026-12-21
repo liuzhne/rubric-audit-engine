@@ -3,6 +3,7 @@ from typing import Optional
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
+from pydantic import Field
 
 
 class ExportLogRead(BaseModel):
@@ -20,3 +21,13 @@ class ExportLogRead(BaseModel):
 
 class WriteSheetRequest(BaseModel):
     target_id: Optional[str] = None
+
+
+class BatchExportRequest(BaseModel):
+    """输出中心下载一份批次文件。
+
+    ``result_revision`` 是调用方在导出预检里看到的结果版本。对不上说明它看的是旧
+    结果，服务端返回冲突，不按新结果悄悄导出一份它没看过的成绩。
+    """
+
+    result_revision: str = Field(min_length=16)

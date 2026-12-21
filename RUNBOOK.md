@@ -1355,6 +1355,7 @@ OpenRouter 起草专用请求显式携带严格 JSON Schema（包括必需的 mu
 
 | 日期 | 主题 | 操作基线变化 |
 |---|---|---|
+| 2026-12-21 | 输出中心整批文件下载与预览 | 无迁移、无新环境变量；新接口 `GET …/exports/{channel}/preview`、`POST …/exports/{channel}`；契约版本 `2026-12-21.batch-export-files`；排错：历史写已生成却没有文件、下载 409、下载 500、预览点锚点变白、与 `pgs export` 行数不同 |
 | 2026-11-18 | 同名分值列评审修正 | 无迁移、无新命令；排错 11.22 补充整行说明与“4分”写法 |
 | 2026-11-17 | 导入评分表时自动识别表格结构 | 新开关 `IMPORT_STRUCTURE_AUTO_ENABLED`（默认关）；无迁移；新接口 `…/structure/apply`、`…/structure/dismiss`；契约版本 `2026-11-17.import-structure-check`；提示词 `rubric-structure@3`；排错：卡片一直识别中、识别结果过期 |
 | 2026-11-17 | 同名分值列与强信号 | 无迁移、无新命令、无新开关；触发条件多一个 `strong` 字段与 E10/E11；排错 11.22（满分都一样、合计远超满分） |
@@ -3689,3 +3690,39 @@ python -m backend.app.scripts.estimate_section_summaries <document_snapshot_id>
 
 维护记录：2026-11-18 · 采用识别结果保留人工新增项：编号冲突的人工项会改用下一个空闲编号，采用后编号变化属预期。
 
+### 2026-12-21 输出中心整批文件下载与预览
+
+- 发布：无迁移、无新环境变量、无新开关。改了前端，照常 `python scripts/build_web_static.py --with-workbench` 重建 `public/`。契约版本升为 `2026-12-21.batch-export-files`，已打开的旧页面在下一次写操作或切换页面前自动刷新。
+- 接口（`channel` 为 `html_report` / `xlsx` / `json`）：
+  - 预览 `GET /api/batches/{id}/exports/{channel}/preview`：与下载同一份数据（报告 HTML；成绩单两张表，每张最多 500 行；JSON 文档），不记导出事件。
+  - 下载 `POST /api/batches/{id}/exports/{channel}`，请求体 `{"result_revision": "<导出预检返回的结果版本>"}`：返回附件，记一条 `scope=batch` 的 `ExportEvent`；文件不落存储，历史里不能重新下载。
+  - 两者都要组织管理员或教师（`member` 返回 403），且只能操作自己看得到的任务（个人隔离，看不到返回 404）。
+- 本地手工核对（开发模式，不需要登录）：
+
+```bash
+curl -s localhost:8000/api/batches/<batch_id>/export-precheck | jq -r .result_revision
+```
+
+```bash
+curl -s -OJ -X POST localhost:8000/api/batches/<batch_id>/exports/html_report -H 'Content-Type: application/json' -d '{"result_revision":"<上一步的值>"}'
+```
+
+  `curl -J` 只认 ASCII 备用名（`batch-<前 8 位>-report-<时间>.html`）；浏览器用的是中文文件名。
+- 验证：后端 `backend/app/tests/test_batch_export_files.py`；前端 `src/views/ExportsView.test.js`、`src/api/client.test.js`；浏览器验收 `e2e/workflow.spec.js` 的 V11（真的下载文件并读内容、预览 iframe 与锚点跳转）。
+- 排错：导出历史写着「已生成」，浏览器里却没有文件。
+  - 报错指向：像是浏览器拦截了下载，或下载接口坏了。
+  - 真正原因：这条记录是修复前的页面写的——旧版输出中心的「生成」只写事件、从不产出文件。历史也不保存文件，不能从历史里重新下载。刷新页面，在卡片上点「下载」重新生成。区分办法：请求日志里只有 `POST …/export-events`、没有 `POST …/exports/{channel}`，或 `export_events.created_at` 早于这次发布。
+- 排错：点「下载」或「预览」报 409。
+  - 报错指向：下载按钮、文件生成。
+  - 真正原因看文案：「仍有 N 个阻塞任务未解决，总分尚不成立。」「仍有 N 项给分未经人工确认。」是成绩单的门槛（与预检 `can_export_final` 同一条件），去「结果复核」处理完再导出，报告与结构化数据不受这条限制。「批次结果已更新，请刷新后重试。」「批次结果正在变化，请稍后重试。」「生成期间评分结果有变化，未交出文件，请重试。」是有人在改分、重评，或评分任务还在跑：页面会重新取预检，再点一次即可；评分任务没结束时会反复出现，等它结束。
+- 排错：下载报 500「文件生成失败，已记入导出历史。」
+  - 报错指向：前端提示与历史里那条「失败」记录（只有一行异常摘要，最多 500 字）。
+  - 真正原因在 app 日志：搜 `batch export failed: batch=<id> channel=<通道>`，后面是完整堆栈。
+- 排错：预览里点报告总览的序号，报告整块变白。
+  - 报错指向：像是报告内容丢了。
+  - 真正原因：`srcdoc` 文档的基准地址继承父页面，`#paper-2` 被解析成工作台地址，iframe 被导航走，沙箱里脚本不跑所以是白的。`ExportPreviewDialog.vue` 在 `<head>` 后补了 `<base href="about:srcdoc">`，改这个组件时不要去掉。下载的文件直接打开不受影响。
+- 排错：`pgs export` 或旧接口 `GET /api/batches/{id}/export.xlsx` 导出的成绩单比输出中心多几行。
+  - 报错指向：像是输出中心漏了材料。
+  - 真正原因：旧路径导出批次下全部 run，重评前的旧结果也在；输出中心每份材料只取当前结果，没有有效结论的材料不进成绩单（报告与 JSON 里写明了数量）。以输出中心为准；旧路径为 CLI 兼容保留，没有改。
+
+维护记录：2026-12-21 · 输出中心整批文件下载与预览：新接口与手工核对命令、契约版本、验证入口，五条排错。

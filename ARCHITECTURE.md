@@ -153,6 +153,7 @@ sequenceDiagram
 - `BatchScoringJob` 保存 generation、观察策略 hash、runner lease/heartbeat；`BatchScoringItem` 保存逐论文状态、attempt、错误和 telemetry。取消只影响未启动项，重试只恢复失败/取消项。
 - `ScoreItem` 保留 AI 结果与人工 final 值；`ReviewLog` 记录理由和操作者。v2 的 invalid/block item 必须经显式 resolution capability 后才能提交复核。
 - 报告和导出只投影持久化结果：v1 走 `report/generator.py`、`spreadsheet/excel.py`；v2 走 `generic_export.py`、`generic_generator.py`、`spreadsheet/generic.py`。
+- 输出中心的整批文件（HTML 评审报告、成绩单 xlsx、结构化数据 JSON）走 `services/batches/export_files.py`：结果集合与导出预检用同一个选择器（`select_current_results`），每份材料只取当前有效结论。`GET /api/batches/{id}/exports/{channel}/preview` 返回同一份数据的预览、不记事件；`POST /api/batches/{id}/exports/{channel}` 在请求内生成文件、记一条 `ExportEvent`、以附件返回，文件不落存储。逐 run 的旧报告/JSON 接口与 `GET /api/batches/{id}/export.xlsx`（CLI `pgs export` 同口径）不变。
 
 ## 5. 数据流与持久化
 
@@ -167,7 +168,7 @@ sequenceDiagram
 | v1 文档 | `GradingBatch`、`Paper`、`PaperChunk` | 保存解析状态、对象引用、结构化 JSON 与证据块；正式批次锁定 rubric version |
 | 执行与复核 | `ScoringRun`、`ScoreItem`、`RuleScoringTask`、`ManualReviewTask`、`ReviewLog` | Core run 保存完整身份；规则任务保存结果/错误检查点；人工任务按组织、版本和冻结证据解决；历史自动结果不重写 |
 | 批任务与门禁 | `BatchScoringJob`、`BatchScoringItem`、`ReleaseGateProfile`、`ReleaseGateRun`、`ReleaseGateApproval` | 持久化恢复、观察和审批链；test-only 结果不可转为生产授权 |
-| 校准与输出 | `CalibrationAnchor`、`SpreadsheetWriteLog` | 锚点按 code 注入；Google/Mock 写表及 v1/v2 Excel 导出均留审计日志，`target_type` 区分通道 |
+| 校准与输出 | `CalibrationAnchor`、`SpreadsheetWriteLog`、`ExportEvent` | 锚点按 code 注入；Google/Mock 写表及 v1/v2 Excel 导出均留审计日志，`target_type` 区分通道；输出中心的整批下载只写 `ExportEvent`（记结果版本，不存文件），不写 `SpreadsheetWriteLog` |
 
 ### 5.2 文件与对象存储
 
@@ -592,6 +593,7 @@ RubricsView 的第 3 步按当前模板状态呈现：draft 显示条款/模板�
 
 | 日期 | 主题 | 架构核对结果 |
 |---|---|---|
+| 2026-12-21 | 输出中心整批文件下载与预览 | 新增 `services/batches/export_files.py` 与两个接口（预览 GET、下载 POST）；`report/generator`、`spreadsheet/excel` 拆出可复用的批次函数，旧导出行为不变；文件不落存储，下载记一条 `ExportEvent`；前端新增 `ExportPreviewDialog.vue`；无迁移 |
 | 2026-11-18 | 同名分值列评审修正 | 分值列判断排除整行说明、接受“4分”；合计标签取数；按确认结构重新解析也记录声明满分；分组编号不算像分值的列；调用链不变 |
 | 2026-11-17 | 导入评分表时自动识别表格结构 | 新增 `rubric_import/structure_check.py`、`ai_tasks/wake.py`、`ImportStructureCheck.vue`；导入会话有强信号时自动建结构识别任务，对照与采用走代码；状态存 `draft_data.structure_check`，无迁移 |
 | 2026-11-17 | 同名分值列、带说明的合计行与强信号 | `rubric_import/extraction/table_extractor.py` 区分评分项满分与上级分值、识别带说明的合计行与表头声明满分、档位列降级为说明；`triggers.py` 增加 `strong` 与 E10/E11；无迁移，调用链不变 |
@@ -2251,3 +2253,13 @@ post_with_retry(call_context=…, output_limit_fallback=…)
 - 前端：`views/ModelsView.vue`（`/workbench/ops/models`），侧栏“运维”分组下的“模型管理”只对 `view_platform_ops` 显示；表单换算在 `lib/model-capabilities.js`。
 
 维护记录：2026-11-17 · 模型管理页：新增一张表、一个缓存模块、一组平台管理员接口与一个页面；迁移 head 为 `0047_model_capability_overrides`。
+
+### 2026-12-21 输出中心：整批文件下载与预览
+
+- **修的缺陷**：输出中心的「生成」只调用 `POST /api/batches/{id}/export-events` 写一条事件（默认 `generated`），从不产出文件——历史写着「已生成」，浏览器里什么也没有；工作台也没有批次级的 HTML/JSON 接口（只有逐 run 的旧接口，旧 SPA 下线后无入口），页面没有预览。
+- **`services/batches/export_files.py`（新）**：三个文件通道 `html_report` / `xlsx` / `json`（Sheets 写外部表格、不产出文件，不在这里）。`_context` 取 `select_current_results` 与 `build_export_precheck`，两者结果版本不一致即冲突；只收入状态在 `SCORED_STATUSES` 的当前 run，按学号、文件名排序，其余材料计数写进文件。成绩单要求复核清零（与 `can_export_final` 同一条件，服务端校验）；有未解决阻塞任务的材料在报告里总分留空。生成前后各取一次内容指纹（结果版本 + run 状态与总分 + 评分项 `review_revision`），不一致返回冲突、不交出文件。`build_preview` 与 `build_file` 共用同一份数据；`record_event` 写 `scope="batch"` 的事件，失败写 `failed` 与原因。
+- **复用而不改行为**：`report/generator.py` 拆出 `report_artifact`、`_render_report_body` 与新的 `render_batch_report`（一份网页：总览 + 每份材料一节，打印分页），单份报告输出与 M0 基线一致；`spreadsheet/excel.py` 拆出 `batch_sheet_data`、`build_batch_workbook`、`load_runs_for_export`，旧 `export_batch_excel` 改为调用它们，仍导出全部 run 并写 `SpreadsheetWriteLog`。
+- **接口**：`GET /api/batches/{id}/exports/{channel}/preview`、`POST /api/batches/{id}/exports/{channel}`（请求体 `result_revision`），都经 `guards.visible_batch`（组织 + 个人隔离）与 `require_organization_role(org_admin, teacher)`；门槛未过或结果已变返回 409，生成异常返回 500 并记一条失败事件。下载响应带 `Content-Disposition`（中文文件名 + ASCII 备用名）与 `Cache-Control: private, no-store`。导出历史的操作人改为显示名（`batches/exports._actor_names`）。
+- **前端**：`api/client.js` 新增 `api.download`（POST 取 Blob，错误仍按 JSON 解析为 `ApiError`）、`saveBlob`、`fileNameFromDisposition`；`components/ExportPreviewDialog.vue` 用 `sandbox=""` 的 iframe 显示报告、表格页签显示成绩单、`<pre>` 显示 JSON；`views/ExportsView.vue` 每个文件通道给「预览」「下载」。契约版本 `2026-12-21.batch-export-files`。
+
+维护记录：2026-12-21 · 输出中心整批文件下载与预览：新增一个服务模块与两个接口，报告与表格生成拆出批次函数，前端新增预览对话框；无迁移，数据库与存储边界不变。
