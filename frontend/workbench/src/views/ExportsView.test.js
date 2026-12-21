@@ -141,8 +141,8 @@ describe("下载", () => {
     history = [{ id: "e3", channel: "json", scope: "batch", status: "generated", actor_id: "u1", actor_display: "张老师", created_at: "2026-12-21T03:22:30" }];
     const wrapper = await mountView();
 
-    const expected = new Date(Date.UTC(2026, 11, 21, 3, 22, 30)).toLocaleString("zh-CN");
-    expect(wrapper.get("tbody tr td").text()).toBe(expected);
+    // 测试时区固定为北京时间（vite.config.js 的 test.env）。
+    expect(wrapper.get("tbody tr td").text()).toBe("2026/12/21 11:22:30");
     wrapper.unmount();
   });
 

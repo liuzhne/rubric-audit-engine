@@ -593,6 +593,7 @@ RubricsView 的第 3 步按当前模板状态呈现：draft 显示条款/模板�
 
 | 日期 | 主题 | 架构核对结果 |
 |---|---|---|
+| 2026-12-21 | 工作台服务端时间统一按 UTC 解析 | 新增前端模块 `lib/time.js`，7 个页面、3 处模板原样显示与 2 个工具函数改用它；`assistant-workspace.parseServerTime` 改为转出；单元测试时区固定为 `Asia/Shanghai`；接口与数据不变，无迁移 |
 | 2026-12-21 | 输出中心整批文件下载与预览 | 新增 `services/batches/export_files.py` 与两个接口（预览 GET、下载 POST）；`report/generator`、`spreadsheet/excel` 拆出可复用的批次函数，旧导出行为不变；文件不落存储，下载记一条 `ExportEvent`；前端新增 `ExportPreviewDialog.vue`；无迁移 |
 | 2026-11-18 | 同名分值列评审修正 | 分值列判断排除整行说明、接受“4分”；合计标签取数；按确认结构重新解析也记录声明满分；分组编号不算像分值的列；调用链不变 |
 | 2026-11-17 | 导入评分表时自动识别表格结构 | 新增 `rubric_import/structure_check.py`、`ai_tasks/wake.py`、`ImportStructureCheck.vue`；导入会话有强信号时自动建结构识别任务，对照与采用走代码；状态存 `draft_data.structure_check`，无迁移 |
@@ -2263,3 +2264,12 @@ post_with_retry(call_context=…, output_limit_fallback=…)
 - **前端**：`api/client.js` 新增 `api.download`（POST 取 Blob，错误仍按 JSON 解析为 `ApiError`）、`saveBlob`、`fileNameFromDisposition`；`components/ExportPreviewDialog.vue` 用 `sandbox=""` 的 iframe 显示报告、表格页签显示成绩单、`<pre>` 显示 JSON；`views/ExportsView.vue` 每个文件通道给「预览」「下载」。契约版本 `2026-12-21.batch-export-files`。
 
 维护记录：2026-12-21 · 输出中心整批文件下载与预览：新增一个服务模块与两个接口，报告与表格生成拆出批次函数，前端新增预览对话框；无迁移，数据库与存储边界不变。
+
+### 2026-12-21 工作台服务端时间统一按 UTC 解析
+
+- **缺陷**：后端用 `utcnow()` 存不带时区的 UTC 时间，接口序列化也不带 `Z`（如 `2026-12-21T03:22:21.475250`）。工作台 7 个页面（工作台首页、评分任务、运行中任务、任务运行详情、结果复核、账户与连接、输出中心）用 `new Date(value)` 解析，浏览器按本地时间读，在国内显示早 8 小时；评分标准页的执行草稿下拉、规则核对的确认时间、运维页的平台模型配置时间把原始字符串直接印在页面上；另有 4 处手工补 `Z`，遇到已带时区的值会解析失败。
+- **`frontend/workbench/src/lib/time.js`（新）**：`parseServerTime`（不带时区按 UTC，带 `Z` 或偏移量按原样，只有日期按本地那一天；兼容 `str(datetime)` 的空格写法、截掉三位以上的小数）、`formatServerTime`（`toLocaleString("zh-CN")`，缺值显示占位）、`serverTimeMs`（比较先后）。各页的 `formatTime` 改为导入它；`lib/score-jobs.lastHeartbeat`、`lib/ai-tasks.isWaitingForRateLimit` 用 `serverTimeMs`；`lib/assistant-workspace.js` 的同名函数改为从这里转出，评分助手的 `clockText` / `dayText` 行为不变。
+- **测试边界**：`vite.config.js` 的 `test.env.TZ` 固定为 `Asia/Shanghai`；`src/lib/time.test.js` 另有源码契约，扫描 `src/` 下除 `lib/time.js` 外的源码，拦下 `new Date(值)`、`Date.parse(` 与模板里原样的 `{{ …_at }}`。
+- 接口、数据库与导出文件不变（导出文件里的时间仍由后端写成北京时间）。
+
+维护记录：2026-12-21 · 工作台服务端时间统一按 UTC 解析：新增一个前端工具模块，调用方改向；测试时区固定；无迁移，前后端接口不变。

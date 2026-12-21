@@ -5,6 +5,8 @@
  * 任务由后端在后台逐条目执行；页面只轮询任务状态，刷新或关页面不影响执行。
  */
 
+import { serverTimeMs } from "./time.js";
+
 export const ACTIVE_AI_TASK_STATUSES = new Set(["queued", "running"]);
 
 /** @param {any} task */
@@ -19,7 +21,7 @@ export function isActiveAiTask(task) {
  */
 export function isWaitingForRateLimit(task, now = Date.now()) {
   return (task?.items || []).some((/** @type {any} */ item) => item.status === "pending" && item.not_before &&
-    Date.parse(`${item.not_before}Z`) > now);
+    (serverTimeMs(item.not_before) ?? 0) > now);
 }
 
 /**

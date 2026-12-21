@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 
 import { api, ApiError, StaleContextError, saveBlob } from "@/api/client.js";
 import ExportPreviewDialog from "@/components/ExportPreviewDialog.vue";
-import { parseServerTime } from "@/lib/assistant-workspace.js";
+import { formatServerTime as formatTime } from "@/lib/time.js";
 import { useBatchesStore } from "@/stores/batches.js";
 import { useSessionStore } from "@/stores/session.js";
 
@@ -109,15 +109,6 @@ const STATUS_LABEL = {
   succeeded: "成功",
   failed: "失败",
 };
-
-/**
- * 后端给的是不带时区的 UTC 时间。直接 `new Date()` 会当成本地时间，在国内差 8 小时，
- * 和文件名里的北京时间对不上——同一次导出，历史写 03:22、文件名写 11:22。
- */
-function formatTime(value) {
-  const date = parseServerTime(value);
-  return date ? date.toLocaleString("zh-CN") : "—";
-}
 
 async function load(id) {
   if (!id) {

@@ -11,6 +11,7 @@ import {
 } from "@/lib/claude-options.js";
 import SiteLeadsCard from "@/components/SiteLeadsCard.vue";
 import { compactTokens, modelOutputText } from "@/lib/score-jobs.js";
+import { formatServerTime } from "@/lib/time.js";
 import { useSessionStore } from "@/stores/session.js";
 
 /**
@@ -128,8 +129,7 @@ function signalTone(status) {
 // 最近一次全系统巡检（找回卡住的条目）；超过两个周期没巡检时标红。
 function formatSweep(sweep) {
   if (!sweep?.last_swept_at) return "尚无记录";
-  const date = new Date(`${sweep.last_swept_at}Z`);
-  return Number.isNaN(date.getTime()) ? sweep.last_swept_at : date.toLocaleString("zh-CN");
+  return formatServerTime(sweep.last_swept_at, sweep.last_swept_at);
 }
 
 onMounted(async () => {
@@ -247,7 +247,7 @@ onMounted(async () => {
         </span>
       </p>
       <p v-if="platformLlm?.configured" class="faint">
-        由 {{ platformLlm.configured_by }} 于 {{ platformLlm.configured_at }} 配置。
+        由 {{ platformLlm.configured_by }} 于 {{ formatServerTime(platformLlm.configured_at) }} 配置。
       </p>
 
       <button

@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { useRouter } from "vue-router";
 
+import { formatServerTime as formatTime } from "@/lib/time.js";
 import { useBatchesStore } from "@/stores/batches.js";
 import { useSessionStore } from "@/stores/session.js";
 import { STAGES, STAGE_ORDER, stageLabel, stageTone } from "@/stores/stages.js";
@@ -30,12 +31,6 @@ const filters = computed(() =>
 
 function toneClass(code) {
   return { ok: "chip-ok", warn: "chip-warn", active: "chip-ok" }[stageTone(code)] || "";
-}
-
-function formatTime(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("zh-CN");
 }
 
 function percent(ratio) {

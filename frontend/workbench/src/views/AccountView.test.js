@@ -152,7 +152,8 @@ it("创建邀请与签发重置后给出可以直接打开的链接，而不是�
     ? [{ user_id: "u1", username: "zhang", display_name: "张老师", email: "zhang@example.test", role: "teacher" }]
     : []);
   api.post.mockImplementation(async (url) => url.endsWith("/password-reset-token")
-    ? { reset_token: "reset+token/1", expires_at: "2026-11-12T00:00:00Z" }
+    // 后端给的是不带时区的 UTC 时间（`utcnow()`），照真实格式写。
+    ? { reset_token: "reset+token/1", expires_at: "2026-11-12T00:00:00" }
     : { email: "new@example.test", invitation_token: "invite_token-1" });
   const writeText = vi.fn().mockResolvedValue();
   vi.stubGlobal("navigator", { clipboard: { writeText } });
@@ -173,5 +174,7 @@ it("创建邀请与签发重置后给出可以直接打开的链接，而不是�
   // 令牌里的 + 与 / 要转义，否则对方打开后 + 会被读成空格，令牌对不上。
   expect(wrapper.get(".secret code").text())
     .toBe(`${window.location.origin}/reset-password?token=reset%2Btoken%2F1`);
+  // 有效期按 UTC 解析再按北京时间显示；当本地时间解析会早 8 小时，写成 00:00:00。
+  expect(wrapper.text()).toContain("有效期至 2026/11/12 08:00:00。");
   vi.unstubAllGlobals();
 });

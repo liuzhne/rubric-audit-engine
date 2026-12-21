@@ -1355,6 +1355,7 @@ OpenRouter 起草专用请求显式携带严格 JSON Schema（包括必需的 mu
 
 | 日期 | 主题 | 操作基线变化 |
 |---|---|---|
+| 2026-12-21 | 工作台服务端时间统一按 UTC 解析 | 无迁移、无新命令；单元测试时区固定为 `Asia/Shanghai`（`vite.config.js` 的 `test.env`）；新源码契约 `src/lib/time.test.js`；排错：页面时间差 8 小时、时间断言本机与 CI 结果不同、新代码被契约拦下 |
 | 2026-12-21 | 输出中心整批文件下载与预览 | 无迁移、无新环境变量；新接口 `GET …/exports/{channel}/preview`、`POST …/exports/{channel}`；契约版本 `2026-12-21.batch-export-files`；排错：历史写已生成却没有文件、下载 409、下载 500、预览点锚点变白、与 `pgs export` 行数不同 |
 | 2026-11-18 | 同名分值列评审修正 | 无迁移、无新命令；排错 11.22 补充整行说明与“4分”写法 |
 | 2026-11-17 | 导入评分表时自动识别表格结构 | 新开关 `IMPORT_STRUCTURE_AUTO_ENABLED`（默认关）；无迁移；新接口 `…/structure/apply`、`…/structure/dismiss`；契约版本 `2026-11-17.import-structure-check`；提示词 `rubric-structure@3`；排错：卡片一直识别中、识别结果过期 |
@@ -3726,3 +3727,20 @@ curl -s -OJ -X POST localhost:8000/api/batches/<batch_id>/exports/html_report -H
   - 真正原因：旧路径导出批次下全部 run，重评前的旧结果也在；输出中心每份材料只取当前结果，没有有效结论的材料不进成绩单（报告与 JSON 里写明了数量）。以输出中心为准；旧路径为 CLI 兼容保留，没有改。
 
 维护记录：2026-12-21 · 输出中心整批文件下载与预览：新接口与手工核对命令、契约版本、验证入口，五条排错。
+
+### 2026-12-21 工作台服务端时间统一按 UTC 解析
+
+- 无迁移、无新命令、无新环境变量。改了前端，照常 `python scripts/build_web_static.py --with-workbench` 重建 `public/`。
+- 前端显示服务端时间一律用 `src/lib/time.js`：`formatServerTime(value)` 显示完整时间，`parseServerTime(value)` 取 `Date` 自己排版，`serverTimeMs(value)` 比较先后。不要直接 `new Date(value)`。
+- 单元测试时区固定为 `Asia/Shanghai`（`vite.config.js` 的 `test.env`），本机与 CI 结果一致；涉及时间的断言可以直接写北京时间的字面值。
+- 排错：页面上的时间比实际早（或晚）8 小时。
+  - 报错指向：像是服务器时钟或时区配置错了，容易去查实例的系统时区或容器的 `TZ`。
+  - 真正原因：前端用 `new Date(value)` 解析了不带时区的 UTC 字符串，浏览器按本地时间读。接口原始返回本来就是 UTC（例如 `GET /api/batches` 的 `updated_at` 比北京时间小 8 小时），这是正常的；改为经 `lib/time.js` 解析。
+- 排错：时间相关的单元测试本机通过、CI 失败（或反过来）。
+  - 报错指向：测试本身或某个页面。
+  - 真正原因：测试时区没固定住，`vite.config.js` 的 `test.env.TZ` 被删或改了。`src/lib/time.test.js` 的「测试时区固定为北京时间」会最先失败，指出这一点。
+- 排错：新代码被 `src/lib/time.test.js` 的「不直接用 new Date(值) 或 Date.parse 解析字符串」或「模板里不原样显示时间字段」拦下。
+  - 报错指向：契约测试，列出文件与行号。
+  - 处理：服务端时间改用 `lib/time.js`；确实不是服务端时间（例如用年月日拼本地日期）时，在契约里加例外并写明原因，不要绕开扫描。
+
+维护记录：2026-12-21 · 工作台服务端时间统一按 UTC 解析：测试时区、共用模块的用法与三条排错。

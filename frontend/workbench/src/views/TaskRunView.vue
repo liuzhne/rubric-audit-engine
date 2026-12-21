@@ -6,6 +6,7 @@ import { api, ApiError, StaleContextError } from "@/api/client.js";
 import { createVisiblePoller } from "@/lib/polling.js";
 import { ACTIVE_JOB_STATUSES, itemStatusLabel, itemUsageText, jobPercent, jobStatusLabel, lastHeartbeat } from "@/lib/score-jobs.js";
 import { cancelScoringJob, canRetryJob, retryScoringJob, startScoringJob } from "@/lib/scoring-actions.js";
+import { formatServerTime as formatTime } from "@/lib/time.js";
 
 const route = useRoute();
 const batchId = String(route.params.batchId);
@@ -50,12 +51,6 @@ async function loadLatestJob() {
     if (err instanceof ApiError && err.status === 404) return null;
     throw err;
   }
-}
-
-function formatTime(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("zh-CN");
 }
 
 function tone(status) {
