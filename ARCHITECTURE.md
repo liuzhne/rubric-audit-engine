@@ -593,6 +593,7 @@ RubricsView 的第 3 步按当前模板状态呈现：draft 显示条款/模板�
 
 | 日期 | 主题 | 架构核对结果 |
 |---|---|---|
+| 2026-12-21 | 输出中心评审修正 | 内容指纹改按选中 run 时的结果版本并纳入复核任务与评分项确认状态；预览返回指纹、从预览下载带回比对；结构化数据置空阻塞项总分；失败只记排查编号；旧 `POST /export-events` 对文件通道返回 410；预览弹窗焦点约束；无迁移 |
 | 2026-12-21 | 工作台服务端时间统一按 UTC 解析 | 新增前端模块 `lib/time.js`，7 个页面、3 处模板原样显示与 2 个工具函数改用它；`assistant-workspace.parseServerTime` 改为转出；单元测试时区固定为 `Asia/Shanghai`；接口与数据不变，无迁移 |
 | 2026-12-21 | 输出中心整批文件下载与预览 | 新增 `services/batches/export_files.py` 与两个接口（预览 GET、下载 POST）；`report/generator`、`spreadsheet/excel` 拆出可复用的批次函数，旧导出行为不变；文件不落存储，下载记一条 `ExportEvent`；前端新增 `ExportPreviewDialog.vue`；无迁移 |
 | 2026-11-18 | 同名分值列评审修正 | 分值列判断排除整行说明、接受“4分”；合计标签取数；按确认结构重新解析也记录声明满分；分组编号不算像分值的列；调用链不变 |
@@ -2258,12 +2259,12 @@ post_with_retry(call_context=…, output_limit_fallback=…)
 ### 2026-12-21 输出中心：整批文件下载与预览
 
 - **修的缺陷**：输出中心的「生成」只调用 `POST /api/batches/{id}/export-events` 写一条事件（默认 `generated`），从不产出文件——历史写着「已生成」，浏览器里什么也没有；工作台也没有批次级的 HTML/JSON 接口（只有逐 run 的旧接口，旧 SPA 下线后无入口），页面没有预览。
-- **`services/batches/export_files.py`（新）**：三个文件通道 `html_report` / `xlsx` / `json`（Sheets 写外部表格、不产出文件，不在这里）。`_context` 取 `select_current_results` 与 `build_export_precheck`，两者结果版本不一致即冲突；只收入状态在 `SCORED_STATUSES` 的当前 run，按学号、文件名排序，其余材料计数写进文件。成绩单要求复核清零（与 `can_export_final` 同一条件，服务端校验）；有未解决阻塞任务的材料在报告里总分留空。生成前后各取一次内容指纹（结果版本 + run 状态与总分 + 评分项 `review_revision`），不一致返回冲突、不交出文件。`build_preview` 与 `build_file` 共用同一份数据；`record_event` 写 `scope="batch"` 的事件，失败写 `failed` 与原因。
+- **`services/batches/export_files.py`（新）**：三个文件通道 `html_report` / `xlsx` / `json`（Sheets 写外部表格、不产出文件，不在这里）。`_context` 取 `select_current_results` 与 `build_export_precheck`，两者结果版本不一致即冲突；只收入状态在 `SCORED_STATUSES` 的当前 run，按学号、文件名排序，其余材料计数写进文件。成绩单要求复核清零（与 `can_export_final` 同一条件，服务端校验）；有未解决阻塞任务的材料在报告与结构化数据里都不给最终总分与等级（JSON 另列 `totals_withheld_run_ids`，单份 `run-export@1` 不变）。内容指纹 = 结果版本 + run 状态与总分 + 评分项修订号、确认状态与最终分 + 复核任务状态；生成前的指纹用选中这组 run 时的结果版本，生成后的复查（`_current_fingerprint`）现读，中途有重评或改分就返回冲突、不交出文件。`build_preview` 与 `build_file` 共用同一份数据：预览同样做生成后复查并带回 `content_fingerprint`，`build_file` 的 `expected_fingerprint` 与之比对。`record_event` 写 `scope="batch"` 的事件，失败写 `failed` 与排查编号。
 - **复用而不改行为**：`report/generator.py` 拆出 `report_artifact`、`_render_report_body` 与新的 `render_batch_report`（一份网页：总览 + 每份材料一节，打印分页），单份报告输出与 M0 基线一致；`spreadsheet/excel.py` 拆出 `batch_sheet_data`、`build_batch_workbook`、`load_runs_for_export`，旧 `export_batch_excel` 改为调用它们，仍导出全部 run 并写 `SpreadsheetWriteLog`。
-- **接口**：`GET /api/batches/{id}/exports/{channel}/preview`、`POST /api/batches/{id}/exports/{channel}`（请求体 `result_revision`），都经 `guards.visible_batch`（组织 + 个人隔离）与 `require_organization_role(org_admin, teacher)`；门槛未过或结果已变返回 409，生成异常返回 500 并记一条失败事件。下载响应带 `Content-Disposition`（中文文件名 + ASCII 备用名）与 `Cache-Control: private, no-store`。导出历史的操作人改为显示名（`batches/exports._actor_names`）。
-- **前端**：`api/client.js` 新增 `api.download`（POST 取 Blob，错误仍按 JSON 解析为 `ApiError`）、`saveBlob`、`fileNameFromDisposition`；`components/ExportPreviewDialog.vue` 用 `sandbox=""` 的 iframe 显示报告、表格页签显示成绩单、`<pre>` 显示 JSON；`views/ExportsView.vue` 每个文件通道给「预览」「下载」。契约版本 `2026-12-21.batch-export-files`。
+- **接口**：`GET /api/batches/{id}/exports/{channel}/preview`、`POST /api/batches/{id}/exports/{channel}`（请求体 `result_revision`，从预览下载时另带 `content_fingerprint`），都经 `guards.visible_batch`（组织 + 个人隔离）与 `require_organization_role(org_admin, teacher)`；门槛未过、结果已变或指纹对不上返回 409，生成异常返回 500 并记一条失败事件（异常原文只进日志，历史与响应只给排查编号）。旧的 `POST /api/batches/{id}/export-events` 对文件通道返回 410，只剩 Sheets 用它。下载响应带 `Content-Disposition`（中文文件名 + ASCII 备用名）与 `Cache-Control: private, no-store`。导出历史的操作人改为显示名（`batches/exports._actor_names`）。
+- **前端**：`api/client.js` 新增 `api.download`（POST 取 Blob，错误仍按 JSON 解析为 `ApiError`）、`saveBlob`、`fileNameFromDisposition`；`components/ExportPreviewDialog.vue` 用 `sandbox=""` 的 iframe 显示报告、表格页签显示成绩单、`<pre>` 显示 JSON；`views/ExportsView.vue` 每个文件通道给「预览」「下载」：预览弹窗里点下载交回预览的结果版本与指纹，被拒（409）就按最新结果重新生成预览并说明；预览的结果版本比页面上的新时刷新预检。弹窗自己把 Tab 关在里面（含从报告 iframe 里 Tab 出来的情况），关闭后焦点还给打开它的控件。`request()` 的中止控制器挂到响应体读完，切换组织能中止还在传的文件。契约版本 `2026-12-21.batch-export-files`。
 
-维护记录：2026-12-21 · 输出中心整批文件下载与预览：新增一个服务模块与两个接口，报告与表格生成拆出批次函数，前端新增预览对话框；无迁移，数据库与存储边界不变。
+维护记录：2026-12-21 · 输出中心整批文件下载与预览：新增一个服务模块与两个接口，报告与表格生成拆出批次函数，前端新增预览对话框；无迁移，数据库与存储边界不变。同日评审修正：指纹绑定选中时的结果版本并纳入复核任务，预览带回指纹、从预览下载比对，结构化数据置空阻塞项总分，失败只记排查编号，旧事件接口拒绝文件通道，弹窗焦点约束。
 
 ### 2026-12-21 工作台服务端时间统一按 UTC 解析
 

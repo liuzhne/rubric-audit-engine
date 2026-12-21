@@ -207,37 +207,55 @@ export async function request(path, options = {}) {
     body = JSON.stringify(options.body);
   }
 
+  /**
+   * 读响应的每一步都可能被切换组织打断：fetch 拿到响应头就返回了，响应体（几 MB 的
+   * 文件）还在路上。控制器要一直挂到响应体读完，`resetContext()` 才中止得了这次传输；
+   * 被中止的读取按“上下文已切换”报给调用方。
+   * @template T
+   * @param {() => Promise<T>} read
+   * @returns {Promise<T>}
+   */
+  const settle = async (read) => {
+    try {
+      return await read();
+    } catch (error) {
+      if (version !== contextVersion) throw new StaleContextError();
+      throw error;
+    }
+  };
+
   let response;
+  let text;
   try {
-    response = await fetch(`${apiBase()}${path}`, {
-      method,
-      credentials: "same-origin",
-      headers,
-      body,
-      signal: controller.signal,
-    });
-  } catch (error) {
+    response = await settle(() =>
+      fetch(`${apiBase()}${path}`, {
+        method,
+        credentials: "same-origin",
+        headers,
+        body,
+        signal: controller.signal,
+      }),
+    );
+
     if (version !== contextVersion) throw new StaleContextError();
-    throw error;
+    noteContract(response);
+
+    if (response.status === 204) return null;
+
+    if (options.responseType === "file" && response.ok) {
+      const blob = await settle(() => response.blob());
+      if (version !== contextVersion) throw new StaleContextError();
+      return {
+        blob,
+        fileName: fileNameFromDisposition(response.headers.get("Content-Disposition")),
+      };
+    }
+
+    text = await settle(() => response.text());
   } finally {
     inflight.delete(controller);
   }
 
-  if (version !== contextVersion) throw new StaleContextError();
-  noteContract(response);
-
-  if (response.status === 204) return null;
-
-  if (options.responseType === "file" && response.ok) {
-    const blob = await response.blob();
-    if (version !== contextVersion) throw new StaleContextError();
-    return {
-      blob,
-      fileName: fileNameFromDisposition(response.headers.get("Content-Disposition")),
-    };
-  }
-
-  const text = await response.text();
   let payload = null;
   if (text) {
     try {

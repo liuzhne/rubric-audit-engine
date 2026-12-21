@@ -824,7 +824,8 @@ export interface paths {
          * @description 按当前结果生成批次文件并交给浏览器，同时记一条导出事件。
          *
          *     一次请求完成生成、记录、交付三件事：文件产出了才记「已生成」，生成失败记
-         *     「失败」并写明原因。结果版本对不上、或成绩单的复核门槛没过，返回 409，不记录。
+         *     「失败」并留排查编号。结果版本或预览指纹对不上、成绩单的复核门槛没过，返回
+         *     409，不记录。
          */
         post: operations["download_batch_export_api_batches__batch_id__exports__channel__post"];
         delete?: never;
@@ -3713,8 +3714,14 @@ export interface components {
          *
          *     ``result_revision`` 是调用方在导出预检里看到的结果版本。对不上说明它看的是旧
          *     结果，服务端返回冲突，不按新结果悄悄导出一份它没看过的成绩。
+         *
+         *     ``content_fingerprint`` 只在从预览里下载时带：预览返回的内容指纹。结果版本只管
+         *     「每份材料取哪个 run」，同一个 run 上改分、处理复核任务都不会让它变；指纹对不上
+         *     说明内容在预览之后变了，服务端返回冲突，要求重新预览。
          */
         BatchExportRequest: {
+            /** Content Fingerprint */
+            content_fingerprint?: string | null;
             /** Result Revision */
             result_revision: string;
         };

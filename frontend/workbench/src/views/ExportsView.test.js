@@ -23,6 +23,8 @@ vi.mock("@/api/client.js", () => ({
  */
 
 const REVISION = "r".repeat(64);
+const NEWER = "n".repeat(64);
+const FINGERPRINT = "f".repeat(64);
 
 function precheck(overrides = {}) {
   return {
@@ -55,13 +57,13 @@ beforeEach(() => {
         html: '<!doctype html><html><head><meta charset="utf-8"></head><body>'
           + '<h1>2026 届论文 · 评审报告</h1><a href="#paper-1">1</a></body></html>',
         complete: true, missing_count: 0,
-        result_revision: REVISION, run_count: 2,
+        result_revision: REVISION, content_fingerprint: FINGERPRINT, run_count: 2,
       };
     }
     if (path === "/batches/b1/exports/xlsx/preview") {
       return {
         channel: "xlsx", kind: "table", file_name: "2026 届论文_成绩单.xlsx", complete: true,
-        missing_count: 1, result_revision: REVISION, run_count: 2,
+        missing_count: 1, result_revision: REVISION, content_fingerprint: FINGERPRINT, run_count: 2,
         sheets: [
           { title: "总分表", headers: ["学号", "最终总分"], rows: [["2020001", 84], ["2020002", null]], total_rows: 2, truncated: false },
           { title: "评分明细表", headers: ["评分项"], rows: [["研究方法"]], total_rows: 900, truncated: true },
@@ -147,12 +149,12 @@ describe("下载", () => {
   });
 
   it("失败的导出在历史里带出原因", async () => {
-    history = [{ id: "e2", channel: "xlsx", scope: "batch", status: "failed", actor_id: "u1", actor_display: "张老师", error_message: "生成失败（RuntimeError: 模板渲染出错）", created_at: "2026-12-21T03:06:39" }];
+    history = [{ id: "e2", channel: "xlsx", scope: "batch", status: "failed", actor_id: "u1", actor_display: "张老师", error_message: "生成失败（服务端错误，排查编号 0123456789ab）", created_at: "2026-12-21T03:06:39" }];
     const wrapper = await mountView();
 
     const row = wrapper.get("tbody tr");
     expect(row.text()).toContain("失败");
-    expect(row.text()).toContain("模板渲染出错");
+    expect(row.text()).toContain("排查编号 0123456789ab");
     wrapper.unmount();
   });
 
@@ -221,7 +223,7 @@ describe("预览", () => {
     wrapper.unmount();
   });
 
-  it("从预览里下载后关闭弹窗", async () => {
+  it("从预览里下载：带上预览的结果版本与内容指纹，下载后关闭弹窗", async () => {
     api.download.mockResolvedValue({ blob: new Blob(["x"]), fileName: "成绩单.xlsx" });
     const wrapper = await mountView();
 
@@ -230,13 +232,72 @@ describe("预览", () => {
     await wrapper.get('[data-test="preview-download"]').trigger("click");
     await flushPromises();
 
+    // 绑定到用户看过的那一版：之后有人改分，服务端据指纹返回 409。
     expect(api.download).toHaveBeenCalledWith(
       "/batches/b1/exports/xlsx",
-      { result_revision: REVISION },
+      { result_revision: REVISION, content_fingerprint: FINGERPRINT },
       expect.anything(),
     );
     expect(saveBlob).toHaveBeenCalledWith(expect.any(Blob), "成绩单.xlsx");
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("列表里直接下载不带指纹，按预检的结果版本", async () => {
+    api.download.mockResolvedValue({ blob: new Blob(["x"]), fileName: "报告.html" });
+    const wrapper = await mountView();
+
+    await button(card(wrapper, "html_report"), "下载").trigger("click");
+    await flushPromises();
+
+    const [, body] = api.download.mock.calls[0];
+    expect(body).toStrictEqual({ result_revision: REVISION });
+    wrapper.unmount();
+  });
+
+  it("预览拿到的结果版本比页面上的新：刷新预检，列表下载随之用新版本", async () => {
+    const preview = api.get.getMockImplementation();
+    api.get.mockImplementation(async (path) => {
+      const value = await preview(path);
+      if (path === "/batches/b1/exports/html_report/preview") {
+        // 页面打开之后有人重评：预览按新的一版生成，预检随后也会给出新版本。
+        check = precheck({ result_revision: NEWER });
+        return { ...value, result_revision: NEWER };
+      }
+      return value;
+    });
+    api.download.mockResolvedValue({ blob: new Blob(["x"]), fileName: "数据.json" });
+    const wrapper = await mountView();
+
+    await button(card(wrapper, "html_report"), "预览").trigger("click");
+    await flushPromises();
+    const prechecks = api.get.mock.calls.filter(([path]) => path === "/batches/b1/export-precheck");
+    expect(prechecks).toHaveLength(2);
+
+    await wrapper.get('[role="dialog"]').findAll("button").find((b) => b.text() === "关闭").trigger("click");
+    await button(card(wrapper, "json"), "下载").trigger("click");
+    await flushPromises();
+    expect(api.download.mock.calls[0][1]).toStrictEqual({ result_revision: NEWER });
+    wrapper.unmount();
+  });
+
+  it("预览之后内容变了：下载被拒时按最新结果重新生成预览并说明，不存文件", async () => {
+    api.download.mockRejectedValueOnce(new ApiError(409, "预览之后评分结果有变化，请重新预览后再下载。"));
+    const wrapper = await mountView();
+
+    await button(card(wrapper, "html_report"), "预览").trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-test="preview-download"]').trigger("click");
+    await flushPromises();
+
+    expect(saveBlob).not.toHaveBeenCalled();
+    const previews = api.get.mock.calls.filter(([path]) => path === "/batches/b1/exports/html_report/preview");
+    expect(previews).toHaveLength(2);
+    const dialog = wrapper.get('[role="dialog"]');
+    expect(dialog.get('[data-test="preview-note"]').text()).toContain("已按最新结果重新生成预览");
+    // 新内容照常显示，用户核对后可以再点下载。
+    expect(dialog.find("iframe").exists()).toBe(true);
+    expect(wrapper.get('[data-test="preview-download"]').attributes("disabled")).toBeUndefined();
     wrapper.unmount();
   });
 

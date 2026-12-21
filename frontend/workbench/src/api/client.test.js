@@ -344,4 +344,37 @@ describe("文件下载（输出中心）", () => {
 
     await expect(failure).rejects.toMatchObject({ status: 409, detail: "批次结果已更新，请刷新后重试。" });
   });
+
+  it("响应头已到、文件还在传时切换组织：同样中止传输，按上下文已切换报出", async () => {
+    resetContractGuard();
+    let signal;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (_url, init) => {
+        signal = init.signal;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "Content-Disposition": 'attachment; filename="a.html"' }),
+          // 模拟真实响应体：fetch 的中止信号同样作用于读取响应体。
+          blob: () =>
+            new Promise((_resolve, reject) => {
+              init.signal.addEventListener(
+                "abort",
+                () => reject(new DOMException("Aborted", "AbortError")),
+                { once: true },
+              );
+            }),
+        };
+      }),
+    );
+
+    const pending = api.download("/batches/b1/exports/html_report", { result_revision: "r" });
+    // 让 fetch 先返回、开始读响应体，再切换组织。
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    resetContext();
+
+    expect(signal.aborted).toBe(true);
+    await expect(pending).rejects.toBeInstanceOf(StaleContextError);
+  });
 });

@@ -29,8 +29,11 @@ const notice = ref(null);
 const busy = ref(false);
 /** 正在下载的通道 key；同一时间只下一份。 */
 const downloading = ref(null);
-/** 预览弹窗：{ channel, payload, loading, error }；关闭时为 null。 */
+/** 预览弹窗：{ channel, payload, loading, error, note }；关闭时为 null。 */
 const preview = ref(null);
+
+/** 从预览里下载时内容已经变了、按最新结果重新生成预览后，弹窗顶部的说明。 */
+const CHANGED_NOTE = "评分结果在预览之后有变化，已按最新结果重新生成预览；请核对后再下载。";
 
 const candidates = computed(() =>
   batches.batches.filter((b) =>
@@ -137,17 +140,30 @@ function failureText(err, fallback) {
  */
 let previewSeq = 0;
 
-async function onPreview(channel) {
+/**
+ * @param {object} channel
+ * @param {string|null} [note] 弹窗顶部的说明（内容变了、重新生成预览时给）。
+ */
+async function onPreview(channel, note = null) {
   const batchId = selected.value;
   const seq = ++previewSeq;
-  preview.value = { channel, payload: null, loading: true, error: null };
+  preview.value = { channel, payload: null, loading: true, error: null, note };
   try {
     const payload = await api.get(`/batches/${batchId}/exports/${channel.key}/preview`);
     if (seq !== previewSeq) return;
-    preview.value = { channel, payload, loading: false, error: null };
+    preview.value = { channel, payload, loading: false, error: null, note };
+    // 页面打开之后结果换过一版（例如有人重评）：预检跟着刷新，页面上的门槛说明和
+    // 列表里直接下载用的结果版本才与预览一致。
+    if (payload.result_revision !== precheck.value?.result_revision) await load(batchId);
   } catch (err) {
     if (err instanceof StaleContextError || seq !== previewSeq) return;
-    preview.value = { channel, payload: null, loading: false, error: failureText(err, "预览失败") };
+    preview.value = {
+      channel,
+      payload: null,
+      loading: false,
+      error: failureText(err, "预览失败"),
+      note: null,
+    };
     if (err instanceof ApiError && err.status === 409) await load(batchId);
   }
 }
@@ -157,16 +173,27 @@ function closePreview() {
   preview.value = null;
 }
 
-async function onDownload(channel) {
+/**
+ * @param {object} channel
+ * @param {boolean} [fromPreview] 是不是在预览弹窗里点的下载。
+ */
+async function onDownload(channel, fromPreview = false) {
   const batchId = selected.value;
   if (!batchId || !precheck.value) return;
+  // 从预览里下载：交回预览的结果版本与内容指纹，绑定到用户看过的那一版内容。之后
+  // 有人改分或处理复核任务，服务端返回 409，而不是交出一份与预览不一样的文件。
+  // 列表里直接下载按预检的结果版本，生成当前内容。
+  const shown = fromPreview ? (preview.value?.payload ?? null) : null;
+  const body = shown
+    ? { result_revision: shown.result_revision, content_fingerprint: shown.content_fingerprint }
+    : { result_revision: precheck.value.result_revision };
   downloading.value = channel.key;
   error.value = null;
   notice.value = null;
   try {
     const { blob, fileName } = await api.download(
       `/batches/${batchId}/exports/${channel.key}`,
-      { result_revision: precheck.value.result_revision },
+      body,
       { organizationId: session.organizationId },
     );
     const name = fileName || `${channel.title}.${channel.format === "html" ? "html" : channel.key}`;
@@ -177,8 +204,13 @@ async function onDownload(channel) {
     downloading.value = null;
     // 切换了组织：旧任务的结果不能再往新组织的界面里刷。
     if (err instanceof StaleContextError) return;
-    error.value = failureText(err, "导出失败");
-    if (preview.value) preview.value = { ...preview.value, error: error.value };
+    if (shown && preview.value && err instanceof ApiError && err.status === 409) {
+      // 内容在预览之后变了：按最新结果重新生成预览，让用户看过新内容再下载。
+      await onPreview(channel, CHANGED_NOTE);
+    } else {
+      error.value = failureText(err, "导出失败");
+      if (preview.value) preview.value = { ...preview.value, error: error.value };
+    }
   }
   downloading.value = null;
   // 成功、失败、结果已更新都要刷新：历史要出现这一条，预检要拿到新的结果版本。
@@ -384,8 +416,9 @@ onMounted(async () => {
       :loading="preview.loading"
       :error="preview.error"
       :downloading="downloading === preview.channel.key"
+      :note="preview.note"
       @close="closePreview"
-      @download="onDownload(preview.channel)"
+      @download="onDownload(preview.channel, true)"
     />
   </div>
 </template>

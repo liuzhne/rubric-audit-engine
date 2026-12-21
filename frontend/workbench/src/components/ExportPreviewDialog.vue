@@ -16,6 +16,8 @@ const props = defineProps({
   loading: { type: Boolean, default: false },
   error: { type: String, default: null },
   downloading: { type: Boolean, default: false },
+  /** 弹窗顶部的说明，例如内容在预览之后变了、已重新生成。 */
+  note: { type: String, default: null },
 });
 
 const emit = defineEmits(["close", "download"]);
@@ -39,6 +41,24 @@ function withSrcdocBase(html) {
 
 const activeSheet = ref(0);
 const closeButton = ref(null);
+const dialogEl = ref(null);
+
+/** 打开预览之前焦点所在的控件（通常是「预览」按钮）；关闭时把焦点还给它。 */
+const opener = typeof document === "undefined" ? null : document.activeElement;
+
+const FOCUSABLE = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "iframe",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+function focusables() {
+  return dialogEl.value ? [...dialogEl.value.querySelectorAll(FOCUSABLE)] : [];
+}
 
 const sheet = computed(() => props.preview?.sheets?.[activeSheet.value] ?? null);
 
@@ -62,8 +82,42 @@ function cellText(value) {
   return String(value);
 }
 
+/**
+ * `aria-modal` 只告诉读屏软件这是弹窗，不会把焦点关在里面：Tab 自己在弹窗内循环。
+ * 否则加载期间「下载」置灰、焦点在「关闭」上，Shift+Tab 一下就走到遮罩后面的导出
+ * 按钮，还能按下去。
+ */
 function onKeydown(event) {
-  if (event.key === "Escape") emit("close");
+  if (event.key === "Escape") {
+    emit("close");
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const items = focusables();
+  if (!items.length) {
+    event.preventDefault();
+    return;
+  }
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  const inside = Boolean(dialogEl.value?.contains(active));
+  if (event.shiftKey && (!inside || active === first)) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (!inside || active === last)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+/**
+ * 焦点落到弹窗外面时拉回来。报告在 iframe 里，那里面的按键传不到本页：从报告最后
+ * 一个链接再按 Tab，浏览器会把焦点交给 iframe 后面的页面元素，只能在这里接住。
+ */
+function onFocusIn(event) {
+  if (!dialogEl.value || dialogEl.value.contains(event.target)) return;
+  (focusables()[0] ?? dialogEl.value).focus();
 }
 
 watch(
@@ -75,21 +129,29 @@ watch(
 
 onMounted(async () => {
   document.addEventListener("keydown", onKeydown);
+  document.addEventListener("focusin", onFocusIn);
   await nextTick();
   closeButton.value?.focus();
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener("keydown", onKeydown);
+  // 先摘掉 focusin，再还焦点：否则把焦点交给弹窗外的控件会被它拉回来。
+  document.removeEventListener("focusin", onFocusIn);
+  if (opener instanceof HTMLElement && opener !== document.body && opener.isConnected) {
+    opener.focus();
+  }
 });
 </script>
 
 <template>
   <div
+    ref="dialogEl"
     class="backdrop"
     role="dialog"
     aria-modal="true"
     aria-labelledby="export-preview-title"
+    tabindex="-1"
     @click.self="emit('close')"
   >
     <div class="dialog card">
@@ -112,11 +174,17 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <div v-if="preview && (!preview.complete || preview.missing_count)" class="dialog-notes">
-        <p v-if="!preview.complete" class="notice notice-warn">
+      <div
+        v-if="note || (preview && (!preview.complete || preview.missing_count))"
+        class="dialog-notes"
+      >
+        <p v-if="note" class="notice notice-warn" role="status" data-test="preview-note">
+          {{ note }}
+        </p>
+        <p v-if="preview && !preview.complete" class="notice notice-warn">
           复核尚未完成：内容可能还会变化，不作为正式成绩。
         </p>
-        <p v-if="preview.missing_count" class="faint">
+        <p v-if="preview?.missing_count" class="faint">
           另有 {{ preview.missing_count }} 份材料没有有效评分结果，未收入。
         </p>
       </div>

@@ -17,6 +17,11 @@
   结果」）。生成前后各取一次内容指纹，不一致返回冲突，不交出半新半旧的文件。
 - **文件与预览共用同一份数据**：预览看到的就是下载得到的。预览不记导出事件——数据
   没有离开系统——但与下载同一角色门槛，否则预览就成了绕开门槛拿报告的路。
+- **从预览里下载，绑定预览那一版内容**：预览带回内容指纹，下载时带上它；之后有人
+  改分、处理复核任务，指纹对不上就返回冲突，要求重新预览，不交出一份和预览不一样
+  的文件。
+- **阻塞项总分不成立**：有未解决阻塞任务的材料，报告与结构化数据里的最终总分、等级
+  都留空（计划 §5-F「保持空总分并标注未完成」），结构化数据另列出这些 run。
 """
 
 from __future__ import annotations
@@ -113,7 +118,7 @@ class _Context:
     missing_paper_ids: tuple
     #: 收入文件的 run（选择器给出的顺序）；指纹前后两次都按这一组取。
     run_ids: tuple = ()
-    #: 加载实体之前取的内容指纹；只有生成文件时才取。
+    #: 加载实体之前取的内容指纹（按选中这组 run 时的结果版本算）；只有要指纹时才取。
     fingerprint: str | None = None
 
 
@@ -129,8 +134,14 @@ def _context(session, batch, *, fingerprint=False):
         if selection.run_statuses.get(paper_id) in SCORED_STATUSES
     )
     # 指纹要在加载实体**之前**取：文件内容来自下面加载的实体，加载之后才取，
-    # 两步之间的改分就落在两次指纹都看不见的地方。
-    before = _content_fingerprint(session, batch, valid_run_ids) if fingerprint else None
+    # 两步之间的改分就落在两次指纹都看不见的地方。结果版本用**选中这组 run 时**
+    # 的那一版，不再现读：现读的话，选中之后、取指纹之前落地的重评会被算进「之前」，
+    # 生成后的复查也就看不出这批 run 已经被替换。
+    before = (
+        _content_fingerprint(session, valid_run_ids, selection.revision)
+        if fingerprint
+        else None
+    )
     runs = load_runs_for_export(session, list(valid_run_ids))
     runs.sort(key=_paper_order)
     missing = tuple(
@@ -159,15 +170,19 @@ def _require_gate(channel, context):
         raise ExportBlocked(item["message"] for item in context.precheck["blocking"])
 
 
-def _content_fingerprint(session, batch, run_ids):
-    """决定文件内容的那几样东西的摘要：结果集合、各 run 的状态与总分、各评分项的修订号。
+def _content_fingerprint(session, run_ids, revision):
+    """决定文件内容的那几样东西的摘要：结果版本、各 run 的状态与总分、各评分项的
+    修订号与确认状态、各复核任务的状态（阻塞任务决定总分印不印、文件标不标未完成）。
+
+    ``revision`` 由调用方给：生成前用选中这组 run 时的版本，生成后用现读的版本
+    （见 ``_current_fingerprint``），两者不同就说明中途有重评。
 
     只取列、不取实体：会话里已经加载过的对象不会因为再查一次而刷新，取实体会读到
     旧值，指纹也就失去意义。run 被删掉同样会让指纹变化（少了一行）。
     """
 
     run_ids = list(run_ids)
-    parts = [select_current_results(session, batch).revision]
+    parts = [revision]
     if run_ids:
         for row in session.execute(
             select(ScoringRun.id, ScoringRun.status, ScoringRun.final_total_score)
@@ -176,12 +191,29 @@ def _content_fingerprint(session, batch, run_ids):
         ):
             parts.append("run:%s:%s:%s" % tuple(row))
         for row in session.execute(
-            select(ScoreItem.id, ScoreItem.review_revision)
+            select(
+                ScoreItem.id,
+                ScoreItem.review_revision,
+                ScoreItem.need_manual_review,
+                ScoreItem.final_score,
+            )
             .where(ScoreItem.scoring_run_id.in_(run_ids))
             .order_by(ScoreItem.id)
         ):
-            parts.append("item:%s:%s" % tuple(row))
+            parts.append("item:%s:%s:%s:%s" % tuple(row))
+        for row in session.execute(
+            select(ManualReviewTask.id, ManualReviewTask.status)
+            .where(ManualReviewTask.scoring_run_id.in_(run_ids))
+            .order_by(ManualReviewTask.id)
+        ):
+            parts.append("task:%s:%s" % tuple(row))
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _current_fingerprint(session, batch, run_ids):
+    """生成之后的复查：结果版本现读。选中之后有重评，这里就与生成前的指纹不同。"""
+
+    return _content_fingerprint(session, run_ids, select_current_results(session, batch).revision)
 
 
 # ---------------------------------------------------------------- 三种内容
@@ -214,7 +246,7 @@ def _report_html(session, context, now):
         if run.id in blocked:
             # 计划 §5-F：审计导出在中间状态可用，但「保持空总分并标注未完成」。阻塞项的
             # 结论还不成立，把旧总分印出来，读者会把它当成这份材料的成绩。
-            status = "有未解决的阻塞任务，总分未成立"
+            status = BLOCKED_STATUS
             artifact = dict(
                 artifact, scores=dict(artifact["scores"], final_total=None, grade="")
             )
@@ -260,8 +292,32 @@ def _missing_materials(session, context):
     return result
 
 
+#: 阻塞项的说明：报告的状态列与结构化数据共用一句话。
+BLOCKED_STATUS = "有未解决的阻塞任务，总分未成立"
+
+
+def _json_runs(session, context):
+    """每个 run 仍是 ``run-export@1``；有未解决阻塞任务的，最终总分与等级置空。
+
+    与报告同一条口径（计划 §5-F）：阻塞项的结论还不成立，把库里的旧总分原样写进
+    文件，下游会把它当成这份材料的成绩。AI 初评分照旧保留，它本来就标明是初评。
+    单份导出（``build_run_export``）不动，它没有批次的复核口径。
+    """
+
+    blocked = _open_blocking_run_ids(session, [run.id for run in context.runs])
+    entries = []
+    for run in context.runs:
+        entry = build_run_export(session, run.id)
+        if run.id in blocked:
+            entry["run"] = dict(entry["run"], final_total_score=None, grade=None)
+        entries.append(entry)
+    withheld = [run.id for run in context.runs if run.id in blocked]
+    return entries, withheld
+
+
 def _json_document(session, context, now):
     precheck = context.precheck
+    runs, withheld = _json_runs(session, context)
     return {
         "schema": BATCH_EXPORT_SCHEMA,
         "batch": {
@@ -276,7 +332,10 @@ def _json_document(session, context, now):
         "incomplete_reasons": _incomplete_reasons(context),
         "warnings": [item["message"] for item in precheck["warnings"]],
         "run_count": len(context.runs),
-        "runs": [build_run_export(session, run.id) for run in context.runs],
+        "runs": runs,
+        # 总分未成立（有未解决阻塞任务）的 run：它们的 final_total_score、grade 已置空。
+        "totals_withheld_run_ids": withheld,
+        "totals_withheld_reason": BLOCKED_STATUS if withheld else None,
         "materials_without_results": _missing_materials(session, context),
     }
 
@@ -326,18 +385,23 @@ def _now(now):
 
 
 def build_preview(session, batch, channel, *, now=None):
-    """预览内容。不写导出事件，不要求调用方给出结果版本：读到哪一版就返回哪一版。"""
+    """预览内容。不写导出事件，不要求调用方给出结果版本：读到哪一版就返回哪一版。
+
+    带回 ``content_fingerprint``：从预览里下载时交回来，服务端据此确认要交出的文件
+    与用户看过的预览是同一版内容。
+    """
 
     if channel not in FILE_CHANNELS:
         raise ValueError("unsupported export channel: %s" % channel)
     now = _now(now)
-    context = _context(session, batch)
+    context = _context(session, batch, fingerprint=True)
     _require_gate(channel, context)
     file_name, _ = _file_names(batch, channel, now)
     payload = {
         "channel": channel,
         "file_name": file_name,
         "result_revision": context.selection.revision,
+        "content_fingerprint": context.fingerprint,
         "complete": bool(context.precheck["can_export_final"]),
         "run_count": len(context.runs),
         "missing_count": len(context.missing_paper_ids),
@@ -352,14 +416,21 @@ def build_preview(session, batch, channel, *, now=None):
         )
     else:
         payload.update(kind="json", document=_json_document(session, context, now))
+    # 预览也不给半新半旧的内容：带回去的指纹要能准确代表这里显示的东西。
+    if _current_fingerprint(session, batch, context.run_ids) != context.fingerprint:
+        raise ExportConflict("生成预览期间评分结果有变化，请重试。")
     return payload
 
 
-def build_file(session, batch, channel, *, expected_revision, now=None):
+def build_file(session, batch, channel, *, expected_revision, expected_fingerprint=None, now=None):
     """生成要交给用户的文件。
 
     ``expected_revision`` 是调用方在预检里看到的结果版本：对不上说明它看的是旧结果，
     返回冲突而不是按新结果悄悄导出一份它没看过的成绩。
+
+    ``expected_fingerprint`` 是从预览里下载时带回的预览指纹：结果版本只管「每份材料
+    取哪个 run」，同一个 run 上改了分、处理了复核任务，版本不变——只有指纹看得出来。
+    对不上就返回冲突，要求重新预览。从列表直接下载不带它，按当前内容生成。
     """
 
     if channel not in FILE_CHANNELS:
@@ -368,6 +439,8 @@ def build_file(session, batch, channel, *, expected_revision, now=None):
     context = _context(session, batch, fingerprint=True)
     if context.selection.revision != expected_revision:
         raise ExportConflict("批次结果已更新，请刷新后重试。")
+    if expected_fingerprint is not None and expected_fingerprint != context.fingerprint:
+        raise ExportConflict("预览之后评分结果有变化，请重新预览后再下载。")
     _require_gate(channel, context)
 
     if channel == "html_report":
@@ -381,7 +454,7 @@ def build_file(session, batch, channel, *, expected_revision, now=None):
         content = json.dumps(
             _json_document(session, context, now), ensure_ascii=False, indent=2
         ).encode("utf-8")
-    if _content_fingerprint(session, batch, context.run_ids) != context.fingerprint:
+    if _current_fingerprint(session, batch, context.run_ids) != context.fingerprint:
         raise ExportConflict("生成期间评分结果有变化，未交出文件，请重试。")
 
     file_name, fallback_name = _file_names(batch, channel, now)
@@ -419,6 +492,7 @@ def record_event(session, batch, *, organization_id, actor_id, channel, revision
 
 __all__ = [
     "BATCH_EXPORT_SCHEMA",
+    "BLOCKED_STATUS",
     "BatchExportFile",
     "ExportBlocked",
     "ExportConflict",

@@ -3,17 +3,21 @@
 输出中心此前的「生成」只写一条 ExportEvent，历史显示「已生成」，用户却拿不到任何
 文件——审计记录描述了一件没有发生的事。这里锁住修复后的几条口径：
 
-- 一次下载请求 = 按当前结果生成文件 + 记一条事件 + 交出文件；失败记「失败」带原因。
+- 一次下载请求 = 按当前结果生成文件 + 记一条事件 + 交出文件；失败记「失败」，历史里
+  只留排查编号，异常原文只进服务端日志。
 - 文件只收当前结果里有有效结论的 run，重评留下的旧 run 不进文件。
 - 成绩单要复核清零，服务端校验，不只靠按钮置灰；报告与结构化数据可在中间状态导出，
   但文件里写明未完成。
-- 预览与下载同一份数据、同一角色门槛，但不写导出记录。
+- 预览与下载同一份数据、同一角色门槛，但不写导出记录；从预览里下载绑定预览那一版
+  内容（内容指纹），之后内容变了返回冲突。
+- 有未解决阻塞任务的材料，报告与结构化数据都不给最终总分。
 """
 
 from datetime import datetime
 from datetime import timedelta
 import io
 import json
+import logging
 from types import SimpleNamespace
 from urllib.parse import unquote
 
@@ -24,6 +28,7 @@ from backend.app.core.config import settings
 from backend.app.db import models
 from backend.app.services.batches import export_files
 from backend.app.services.batches.results import select_current_results
+from backend.app.services.report.json_export import build_run_export
 from backend.app.services.spreadsheet import excel
 
 
@@ -307,24 +312,75 @@ def test_structured_data_is_a_batch_document_of_run_exports(client):
     # 复核已清零，只是有一份没有结论：可以作为正式数据，但告警照写。
     assert document["complete"] is True
     assert document["warnings"] == ["1 份材料没有有效评分结果，将不计入成绩单。"]
+    assert document["totals_withheld_run_ids"] == []
+    assert document["totals_withheld_reason"] is None
 
 
-def test_a_generation_failure_is_recorded_with_its_reason(client, monkeypatch):
+def test_structured_data_withholds_the_totals_of_blocked_materials(client):
+    """与报告同一条口径：阻塞项的结论还不成立，结构化数据里也不给最终总分与等级。
+
+    只给批次一个 complete=false 不够：读的人分不出哪一份的总分不能用。
+    """
+
+    seeded = _seed(
+        client,
+        [
+            {"student_id": "2020001", "student_name": "张三", "status": "scored", "total": 77, "blocking": True},
+            {"student_id": "2020002", "student_name": "李四", "status": "reviewed", "total": 88},
+        ],
+    )
+
+    downloaded = json.loads(_download(client, seeded, "json").content)
+    previewed = client.get("/api/batches/%s/exports/json/preview" % seeded.batch).json()["document"]
+
+    for document in (downloaded, previewed):
+        runs = {entry["run"]["id"]: entry["run"] for entry in document["runs"]}
+        assert runs[seeded.runs[0]]["final_total_score"] is None
+        assert runs[seeded.runs[0]]["grade"] is None
+        # AI 初评分本来就标明是初评，照旧保留（报告里也印着）。
+        assert runs[seeded.runs[0]]["ai_total_score"] == 77
+        assert runs[seeded.runs[1]]["final_total_score"] == 88
+        assert runs[seeded.runs[1]]["grade"] == "良好"
+        assert document["totals_withheld_run_ids"] == [seeded.runs[0]]
+        assert document["totals_withheld_reason"] == export_files.BLOCKED_STATUS
+        assert document["complete"] is False
+    # 单份导出没有批次的复核口径，保持原样。
+    with client.session_factory() as session:
+        assert build_run_export(session, seeded.runs[0])["run"]["final_total_score"] == 77
+
+
+def test_a_generation_failure_is_recorded_without_exposing_the_exception(
+    client, monkeypatch, caplog
+):
+    """失败要留痕，但异常原文只进日志。
+
+    导出历史对能看到批次的人都可见（不要求导出角色），截断也不等于脱敏；历史与响应
+    只给排查编号，维护者按编号在日志里找到同一条和完整异常。
+    """
+
     seeded = _seed(client, REVIEWED)
 
     def explode(*args, **kwargs):
-        raise RuntimeError("模板渲染出错")
+        raise RuntimeError("模板渲染出错：/srv/app/secret-path")
 
     monkeypatch.setattr(export_files, "_report_html", explode)
+    caplog.set_level(logging.ERROR, logger="backend.app.api.routes.exports")
 
     response = _download(client, seeded, "html_report")
 
     assert response.status_code == 500
-    assert "已记入导出历史" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert "已记入导出历史" in detail
+    reference = detail.split("排查编号 ", 1)[1].rstrip("）。")
+    assert len(reference) == 12
     events = _events(client, seeded.batch)
     assert [(e.channel, e.status) for e in events] == [("html_report", "failed")]
-    assert "RuntimeError" in events[0].error_message
-    assert "模板渲染出错" in events[0].error_message
+    assert events[0].error_message == "生成失败（服务端错误，排查编号 %s）" % reference
+    assert "RuntimeError" not in events[0].error_message
+    assert "secret-path" not in events[0].error_message
+    logged = [r for r in caplog.records if "ref=%s" % reference in r.getMessage()]
+    assert len(logged) == 1
+    assert isinstance(logged[0].exc_info[1], RuntimeError)
 
 
 def test_results_changing_during_generation_yield_a_conflict_not_a_mixed_file(
@@ -333,12 +389,50 @@ def test_results_changing_during_generation_yield_a_conflict_not_a_mixed_file(
     seeded = _seed(client, REVIEWED)
     fingerprints = iter(["before", "after"])
     monkeypatch.setattr(
-        export_files, "_content_fingerprint", lambda session, batch, run_ids: next(fingerprints)
+        export_files, "_content_fingerprint", lambda session, run_ids, revision: next(fingerprints)
     )
 
     response = _download(client, seeded, "json")
 
     assert response.status_code == 409
+    assert "有变化" in response.json()["detail"]
+    assert _events(client, seeded.batch) == []
+
+
+def test_a_rescore_landing_after_the_runs_were_selected_is_a_conflict(client, monkeypatch):
+    """选中这组 run 之后、取指纹之前落地的重评，生成后的复查要看得出来。
+
+    指纹里的结果版本若在取指纹时现读，就会把新版本算进「之前」，生成后再读还是
+    新版本，两边一致——交出去的却是已被替换的旧 run。
+    """
+
+    seeded = _seed(client, REVIEWED)
+    real_precheck = export_files.build_export_precheck
+
+    def precheck_then_rescore(session, batch):
+        result = real_precheck(session, batch)
+        with client.session_factory() as other:
+            current = other.get(models.ScoringRun, seeded.runs[0])
+            later = T0 + timedelta(hours=3)
+            other.add(
+                models.ScoringRun(
+                    paper_id=current.paper_id,
+                    rubric_id=current.rubric_id,
+                    status="scored",
+                    ai_total_score=60,
+                    final_total_score=60,
+                    created_at=later,
+                    finished_at=later,
+                )
+            )
+            other.commit()
+        return result
+
+    monkeypatch.setattr(export_files, "build_export_precheck", precheck_then_rescore)
+
+    response = _download(client, seeded, "json")
+
+    assert response.status_code == 409, response.text
     assert "有变化" in response.json()["detail"]
     assert _events(client, seeded.batch) == []
 
@@ -351,14 +445,35 @@ def test_the_fingerprint_moves_when_a_score_is_edited(client):
         batch = session.get(models.GradingBatch, seeded.batch)
         context = export_files._context(session, batch, fingerprint=True)
         before = context.fingerprint
-        assert before == export_files._content_fingerprint(session, batch, context.run_ids)
+        assert before == export_files._current_fingerprint(session, batch, context.run_ids)
         item = session.scalars(
             select(models.ScoreItem).where(models.ScoreItem.scoring_run_id == seeded.runs[0])
         ).one()
         item.review_revision = (item.review_revision or 1) + 1
         session.commit()
         assert select_current_results(session, batch).revision == seeded.revision
-        assert export_files._content_fingerprint(session, batch, context.run_ids) != before
+        assert export_files._current_fingerprint(session, batch, context.run_ids) != before
+
+
+def test_the_fingerprint_moves_when_a_blocking_task_is_resolved(client):
+    """阻塞任务决定总分印不印：处理掉一个任务，内容就变了，指纹也要变。"""
+
+    seeded = _seed(client, [{"student_id": "1", "status": "scored", "total": 77, "blocking": True}])
+    with client.session_factory() as session:
+        batch = session.get(models.GradingBatch, seeded.batch)
+        context = export_files._context(session, batch, fingerprint=True)
+        task = session.scalars(
+            select(models.ManualReviewTask).where(
+                models.ManualReviewTask.scoring_run_id == seeded.runs[0]
+            )
+        ).one()
+        task.status = "resolved"
+        session.commit()
+        assert select_current_results(session, batch).revision == seeded.revision
+        assert (
+            export_files._current_fingerprint(session, batch, context.run_ids)
+            != context.fingerprint
+        )
 
 
 # ---------------------------------------------------------------- 预览
@@ -387,8 +502,60 @@ def test_preview_carries_the_same_content_and_writes_no_record(client):
 
     assert data.json()["kind"] == "json"
     assert data.json()["document"]["schema"] == export_files.BATCH_EXPORT_SCHEMA
+    # 三种预览是同一份结果，带回同一个内容指纹。
+    fingerprints = {response.json()["content_fingerprint"] for response in (report, table, data)}
+    assert len(fingerprints) == 1 and len(fingerprints.pop()) == 64
     # 预览没有让数据离开系统，不记导出事件。
     assert _events(client, seeded.batch) == []
+
+
+def test_a_download_from_the_preview_is_bound_to_what_was_previewed(client):
+    """改分不换 run，结果版本不变；从预览里下载要靠指纹发现内容已经和预览不一样。"""
+
+    seeded = _seed(client, REVIEWED)
+    shown = client.get("/api/batches/%s/exports/html_report/preview" % seeded.batch).json()
+    url = "/api/batches/%s/exports/html_report" % seeded.batch
+    bound = {
+        "result_revision": shown["result_revision"],
+        "content_fingerprint": shown["content_fingerprint"],
+    }
+
+    assert client.post(url, json=bound).status_code == 200
+
+    with client.session_factory() as session:
+        item = session.scalars(
+            select(models.ScoreItem).where(models.ScoreItem.scoring_run_id == seeded.runs[0])
+        ).one()
+        item.final_score = 18
+        item.review_revision = (item.review_revision or 1) + 1
+        session.commit()
+        batch = session.get(models.GradingBatch, seeded.batch)
+        assert select_current_results(session, batch).revision == seeded.revision
+
+    stale = client.post(url, json=bound)
+    assert stale.status_code == 409
+    assert "重新预览" in stale.json()["detail"]
+    # 列表里直接下载不带指纹：按当前内容生成。
+    assert _download(client, seeded, "html_report").status_code == 200
+    assert [e.status for e in _events(client, seeded.batch)] == ["generated", "generated"]
+    # 指纹格式不对直接拒绝，不当作「没带」。
+    malformed = client.post(url, json=dict(bound, content_fingerprint="abc"))
+    assert malformed.status_code == 422
+
+
+def test_results_changing_while_previewing_yield_a_conflict(client, monkeypatch):
+    """预览带回去的指纹要能代表显示的内容：生成预览期间有变化，同样不给。"""
+
+    seeded = _seed(client, REVIEWED)
+    fingerprints = iter(["before", "after"])
+    monkeypatch.setattr(
+        export_files, "_content_fingerprint", lambda session, run_ids, revision: next(fingerprints)
+    )
+
+    response = client.get("/api/batches/%s/exports/json/preview" % seeded.batch)
+
+    assert response.status_code == 409
+    assert "有变化" in response.json()["detail"]
 
 
 def test_transcript_preview_follows_the_same_gate(client):

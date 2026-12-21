@@ -1,5 +1,6 @@
 import logging
 from typing import Literal
+import uuid
 from typing import Optional
 from urllib.parse import quote
 
@@ -199,7 +200,8 @@ def download_batch_export(
     """按当前结果生成批次文件并交给浏览器，同时记一条导出事件。
 
     一次请求完成生成、记录、交付三件事：文件产出了才记「已生成」，生成失败记
-    「失败」并写明原因。结果版本对不上、或成绩单的复核门槛没过，返回 409，不记录。
+    「失败」并留排查编号。结果版本或预览指纹对不上、成绩单的复核门槛没过，返回
+    409，不记录。
     """
     ensure_dev_user(db)
     batch = guards.visible_batch(db, batch_id, principal)
@@ -208,16 +210,25 @@ def download_batch_export(
     require_organization_role(principal, "org_admin", "teacher")
     try:
         exported = export_files.build_file(
-            db, batch, channel, expected_revision=payload.result_revision
+            db,
+            batch,
+            channel,
+            expected_revision=payload.result_revision,
+            expected_fingerprint=payload.content_fingerprint,
         )
     except export_files.ExportBlocked as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except export_files.ExportConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc))
-    except Exception as exc:  # noqa: BLE001 - 任何生成失败都要留痕，再如实报错
-        logger.exception("batch export failed: batch=%s channel=%s", batch.id, channel)
+    except Exception:  # noqa: BLE001 - 任何生成失败都要留痕，再如实报错
+        # 异常原文只进服务端日志。导出历史对能看到这个批次的人都可见（不要求导出
+        # 角色），截断也不等于脱敏：路径、SQL、内部标识都可能出现在异常文本里。
+        # 历史与响应里只留排查编号，维护者按编号在日志里找到同一条。
+        reference = uuid.uuid4().hex[:12]
+        logger.exception(
+            "batch export failed: ref=%s batch=%s channel=%s", reference, batch.id, channel
+        )
         db.rollback()
-        reason = ("%s: %s" % (type(exc).__name__, exc))[:500]
         export_files.record_event(
             db,
             batch,
@@ -225,9 +236,12 @@ def download_batch_export(
             actor_id=principal.user_id,
             channel=channel,
             revision=payload.result_revision,
-            error="生成失败（%s）" % reason,
+            error="生成失败（服务端错误，排查编号 %s）" % reference,
         )
-        raise HTTPException(status_code=500, detail="文件生成失败，已记入导出历史。")
+        raise HTTPException(
+            status_code=500,
+            detail="文件生成失败，已记入导出历史（排查编号 %s）。" % reference,
+        )
 
     # 先落记录、后交文件：记录写不进去就不交文件，不留没有审计的导出。
     export_files.record_event(
