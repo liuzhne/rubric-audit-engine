@@ -49,5 +49,8 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     include: ["src/**/*.test.js"],
+    // 固定为用户所在的时区。CI 跑在 UTC 下时，「不带时区的时间按本地解析」与「按 UTC
+    // 解析」结果一样，时间显示早 8 小时这类缺陷在 CI 上永远测不出来（见 lib/time.js）。
+    env: { TZ: "Asia/Shanghai" },
   },
 });

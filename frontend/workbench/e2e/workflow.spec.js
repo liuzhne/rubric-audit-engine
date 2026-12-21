@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+
 import { expect, test } from "@playwright/test";
 
 async function selectSeedRubric(page) {
@@ -238,10 +240,12 @@ test.describe("V11 导出", () => {
     await page.goto("/workbench/exports");
 
     const grades = page.locator(".channel", { hasText: "成绩单" });
-    await expect(grades.getByRole("button")).toBeDisabled();
+    await expect(grades.getByRole("button", { name: "不可用" })).toBeDisabled();
+    await expect(grades.getByRole("button", { name: "下载" })).toHaveCount(0);
     // 报告与结构化数据仍可导出，只是会标注未完成。
     const report = page.locator(".channel", { hasText: "HTML 评审报告" });
-    await expect(report.getByRole("button")).toBeEnabled();
+    await expect(report.getByRole("button", { name: "下载" })).toBeEnabled();
+    await expect(report.getByRole("button", { name: "预览" })).toBeEnabled();
   });
 
   test("旧日志不补造操作人", async ({ page }) => {
@@ -251,12 +255,60 @@ test.describe("V11 导出", () => {
     await expect(page.getByText("（旧记录 excel）")).toBeVisible();
   });
 
-  test("导出记录状态是「已生成」而非「已下载」", async ({ page }) => {
+  // 修复前的「生成」只写一条审计：历史写着「已生成」，浏览器里什么也没有。
+  test("下载真的拿到文件，历史写「已生成」而非「已下载」", async ({ page }) => {
     await page.goto("/workbench/exports");
 
-    await page.locator(".channel", { hasText: "HTML 评审报告" }).getByRole("button").click();
-    await expect(page.locator("tbody").getByText("已生成").first()).toBeVisible();
+    const downloading = page.waitForEvent("download");
+    await page.locator(".channel", { hasText: "HTML 评审报告" }).getByRole("button", { name: "下载" }).click();
+    const download = await downloading;
+
+    expect(download.suggestedFilename()).toMatch(/_评审报告_\d{8}-\d{4}\.html$/);
+    const html = await readFile(await download.path(), "utf-8");
+    expect(html).toContain("· 评审报告</h1>");
+    expect(html).toContain("复核尚未完成，本报告不作为正式成绩。");
+    await expect(page.getByRole("status")).toContainText(download.suggestedFilename());
+    const row = page.locator("tbody tr", { hasText: "HTML 评审报告" }).first();
+    await expect(row).toContainText("整批");
+    await expect(row).toContainText("已生成");
     await expect(page.getByText("已下载")).toHaveCount(0);
+  });
+
+  test("结构化数据下载是一份批次 JSON，并标明复核未完成", async ({ page }) => {
+    await page.goto("/workbench/exports");
+
+    const downloading = page.waitForEvent("download");
+    await page.locator(".channel", { hasText: "结构化数据" }).getByRole("button", { name: "下载" }).click();
+    const download = await downloading;
+
+    expect(download.suggestedFilename()).toMatch(/\.json$/);
+    const document = JSON.parse(await readFile(await download.path(), "utf-8"));
+    expect(document.schema).toBe("paper-grading/batch-export@1");
+    expect(document.complete).toBe(false);
+    expect(document.runs.length).toBeGreaterThan(0);
+    expect(document.runs.every((run) => run.schema === "paper-grading/run-export@1")).toBe(true);
+  });
+
+  test("报告可在页内预览：沙箱 iframe，且不记导出记录", async ({ page }) => {
+    await page.goto("/workbench/exports");
+    await expect(page.getByText("（旧记录 excel）")).toBeVisible();
+    const rowsBefore = await page.locator("tbody tr").count();
+
+    await page.locator(".channel", { hasText: "HTML 评审报告" }).getByRole("button", { name: "预览" }).click();
+
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("heading", { name: "HTML 评审报告 · 预览" })).toBeVisible();
+    const frame = page.locator('iframe[title="评审报告预览"]');
+    await expect(frame).toHaveAttribute("sandbox", "");
+    const report = page.frameLocator('iframe[title="评审报告预览"]');
+    await expect(report.getByRole("heading", { level: 1 }).first()).toContainText("评审报告");
+    // 总览的锚点只在报告内部跳转。srcdoc 的基准地址继承本页，没有补 <base> 时
+    // 这一下会把 iframe 导航到工作台地址，沙箱里脚本不跑，整块变白。
+    await report.locator('a[href="#paper-1"]').click();
+    await expect(report.locator("#paper-1")).toBeInViewport();
+    await dialog.getByRole("button", { name: "关闭" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.locator("tbody tr")).toHaveCount(rowsBefore);
   });
 });
 

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { apiUrl } from "@/api/client";
 import { DOCUMENT_TYPES, documentTypeKey, documentTypeLabel } from "@/lib/document-types.js";
+import { parseServerTime } from "@/lib/time.js";
 import ImportStructureCheck from "@/components/ImportStructureCheck.vue";
 
 const props = defineProps({
@@ -132,7 +133,7 @@ function fileNote(kind) {
   const metadata = props.session.file_metadata?.[kind === "word" ? "template" : "rules"];
   const bytes = metadata?.size_bytes ?? selected?.size;
   const size = Number.isFinite(bytes) ? (bytes < 1024 ? `${bytes} B` : `${Math.round(bytes / 1024)} KB`) : "";
-  const uploaded = metadata?.uploaded_at ? new Date(metadata.uploaded_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+  const uploaded = parseServerTime(metadata?.uploaded_at)?.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) ?? "";
   return [size, uploaded && `${uploaded} 上传`, "已解析"].filter(Boolean).join(" · ");
 }
 

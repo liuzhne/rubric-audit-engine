@@ -107,41 +107,25 @@ def _layout(headers, no_wrap):
     }
 
 
-def export_batch_excel(db: Session, batch_id: str):
-    batch = db.scalar(
-        select(GradingBatch)
-        .where(GradingBatch.id == batch_id)
-        .options(selectinload(GradingBatch.rubric), selectinload(GradingBatch.rubric_version))
-    )
-    if batch is None:
-        raise ValueError("batch not found")
+#: 两张表的标题。在线预览按同样的名字分页签。
+SUMMARY_SHEET_TITLE = "总分表"
+DETAIL_SHEET_TITLE = "评分明细表"
+
+
+def batch_sheet_data(db: Session, batch, runs) -> dict:
+    """成绩单两张表的表头与行。
+
+    文件与输出中心的预览共用这一份：预览看到的就是文件里写的，不会出现两套
+    口径各算各的。
+    """
+
     profile = batch_profile(batch)
     summary_spec = summary_columns(profile)
     detail_spec = detail_columns(profile)
-    summary_headers = [header for header, _ in summary_spec]
-    detail_headers = [header for header, _ in detail_spec]
-
-    runs = db.scalars(
-        select(ScoringRun)
-        .join(Paper)
-        .where(Paper.batch_id == batch_id)
-        .options(
-            selectinload(ScoringRun.paper),
-            selectinload(ScoringRun.rubric),
-            selectinload(ScoringRun.items),
-            selectinload(ScoringRun.items).selectinload(ScoreItem.criterion),
-        )
-    ).all()
     review_logs_by_run = _review_logs_by_run(db, runs)
 
-    workbook = Workbook()
-    summary = workbook.active
-    summary.title = "总分表"
-    summary.append(summary_headers)
-
-    detail = workbook.create_sheet("评分明细表")
-    detail.append(detail_headers)
-
+    summary_rows = []
+    detail_rows = []
     for run in runs:
         projection = profile.build_spreadsheet_projection(
             batch=batch,
@@ -149,14 +133,46 @@ def export_batch_excel(db: Session, batch_id: str):
             review_logs=review_logs_by_run.get(run.id, []),
         )
         row = projection["summary"]
-        summary.append(
+        summary_rows.append(
             [
                 (row[key] or "") if key == "finished_at" else row[key]
                 for _, key in summary_spec
             ]
         )
         for item in projection["details"]:
-            detail.append([item[key] for _, key in detail_spec])
+            detail_rows.append([item[key] for _, key in detail_spec])
+
+    return {
+        "summary": {
+            "title": SUMMARY_SHEET_TITLE,
+            "headers": [header for header, _ in summary_spec],
+            "rows": summary_rows,
+        },
+        "detail": {
+            "title": DETAIL_SHEET_TITLE,
+            "headers": [header for header, _ in detail_spec],
+            "rows": detail_rows,
+        },
+    }
+
+
+def build_batch_workbook(sheet_data: dict) -> Workbook:
+    """把 :func:`batch_sheet_data` 的结果写成带排版的工作簿。"""
+
+    summary_headers = sheet_data["summary"]["headers"]
+    detail_headers = sheet_data["detail"]["headers"]
+
+    workbook = Workbook()
+    summary = workbook.active
+    summary.title = sheet_data["summary"]["title"]
+    summary.append(summary_headers)
+    for row in sheet_data["summary"]["rows"]:
+        summary.append(row)
+
+    detail = workbook.create_sheet(sheet_data["detail"]["title"])
+    detail.append(detail_headers)
+    for row in sheet_data["detail"]["rows"]:
+        detail.append(row)
 
     _format_export_sheet(
         summary,
@@ -174,6 +190,49 @@ def export_batch_excel(db: Session, batch_id: str):
             if header in _CONFIDENCE_HEADERS
         },
     )
+    return workbook
+
+
+_RUN_EXPORT_OPTIONS = (
+    selectinload(ScoringRun.paper),
+    selectinload(ScoringRun.rubric),
+    selectinload(ScoringRun.items),
+    selectinload(ScoringRun.items).selectinload(ScoreItem.criterion),
+)
+
+
+def load_runs_for_export(db: Session, run_ids) -> list:
+    """按 id 取 run，连同成绩单与报告要用的关联一次取齐。顺序由调用方决定。"""
+
+    run_ids = list(run_ids)
+    if not run_ids:
+        return []
+    return list(
+        db.scalars(
+            select(ScoringRun)
+            .where(ScoringRun.id.in_(run_ids))
+            .options(*_RUN_EXPORT_OPTIONS)
+        ).all()
+    )
+
+
+def export_batch_excel(db: Session, batch_id: str):
+    batch = db.scalar(
+        select(GradingBatch)
+        .where(GradingBatch.id == batch_id)
+        .options(selectinload(GradingBatch.rubric), selectinload(GradingBatch.rubric_version))
+    )
+    if batch is None:
+        raise ValueError("batch not found")
+
+    runs = db.scalars(
+        select(ScoringRun)
+        .join(Paper)
+        .where(Paper.batch_id == batch_id)
+        .options(*_RUN_EXPORT_OPTIONS)
+    ).all()
+
+    workbook = build_batch_workbook(batch_sheet_data(db, batch, runs))
 
     settings.exports_dir.mkdir(parents=True, exist_ok=True)
     path = settings.exports_dir / ("batch_%s_scores.xlsx" % batch_id)

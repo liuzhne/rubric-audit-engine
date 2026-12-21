@@ -19,6 +19,7 @@ import { documentTypeLabel, rememberDocumentType, rememberedDocumentType } from 
 import { useRubricsStore } from "@/stores/rubrics.js";
 import { useSessionStore } from "@/stores/session.js";
 import { draftRows, rowKey } from "@/lib/ai-draft.js";
+import { formatServerTime } from "@/lib/time.js";
 import {
   canRetryAiTask, classificationTaskProgress, draftTaskProgress, isActiveAiTask, reviewTaskProgress, structureTaskProgress,
 } from "@/lib/ai-tasks.js";
@@ -1360,7 +1361,7 @@ onUnmounted(() => {
               <p v-else class="notice notice-warn">请完成上方未通过的检查项。条款确认后会自动更新检查结果。</p>
             </template>
             <template v-else>
-            <label class="field"><span class="field-label">发布哪一份执行草稿</span><select v-model="chosenCompilation" class="select" :disabled="operationBusy || current.status === 'published'"><option :value="null">请选择</option><option v-for="item in draft?.compilations || []" :key="item.id" :value="item.id" :disabled="item.id !== draft?.active_compilation?.id">{{ item.status === 'validated' ? '校验通过' : item.status === 'blocked' ? '存在阻断' : item.status }} · {{ item.blocker_count }} 个阻断 · {{ item.created_at }}</option></select></label>
+            <label class="field"><span class="field-label">发布哪一份执行草稿</span><select v-model="chosenCompilation" class="select" :disabled="operationBusy || current.status === 'published'"><option :value="null">请选择</option><option v-for="item in draft?.compilations || []" :key="item.id" :value="item.id" :disabled="item.id !== draft?.active_compilation?.id">{{ item.status === 'validated' ? '校验通过' : item.status === 'blocked' ? '存在阻断' : item.status }} · {{ item.blocker_count }} 个阻断 · {{ formatServerTime(item.created_at) }}</option></select></label>
             <label class="field"><span class="field-label">分享给谁</span><select v-model="chosenVisibility" class="select" :disabled="operationBusy || current.status === 'published'"><option :value="null">保持当前（{{ visibilityLabel(current.visibility) }}）</option><option value="organization">本组织</option><option value="system" :disabled="!session.isPlatformAdmin">所有人{{ session.isPlatformAdmin ? '' : '（需平台管理员）' }}</option></select></label>
             </template>
             <div v-if="draft?.active_compilation?.template_links?.length" class="template-links">
