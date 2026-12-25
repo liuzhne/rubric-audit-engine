@@ -30,8 +30,10 @@ KINDS = ("trial", "deploy_assessment")
 STATUSES = ("new", "contacted", "closed", "spam")
 #: 申请来自哪张页面；访客不能自己填，按类型确定。
 SOURCE_PATHS = {"trial": "/", "deploy_assessment": "/about"}
-#: 同一来源在这段时间内原样重复提交时合并进原记录，不新增一行。
-DEDUPE_WINDOW = timedelta(days=30)
+#: 首次提交后这段时间内，同一来源原样重复提交时合并进原记录，不新增一行。
+#: 从首次提交算起：按最近一次算，每天提交一次的行会一直续期，次数越积越多，再提交时
+#: 会把同一网络的其他人一起限流。
+DEDUPE_WINDOW = timedelta(days=1)
 #: 仍在跟进中的申请才合并；已结束或标为垃圾的，再来就是一条新申请。
 DEDUPE_STATUSES = ("new", "contacted")
 PURGE_STATE = "site_leads_purge"
@@ -87,8 +89,8 @@ def _retry_after(oldest: datetime | None, window: timedelta, now: datetime) -> i
 def _enforce_ip_limits(db: Session, ip_hash: str | None, now: datetime) -> None:
     """数的是提交次数，不是行数：重复提交合并进同一行，数行永远到不了上限。
 
-    一行只属于一个来源（见 ``submit_lead``），所以 ``submit_count`` 之和不会少算。行是更早
-    建的时候，窗口外的次数也会算进来——宁可多算，也不为此另建计数表。
+    一行只属于一个来源（见 ``submit_lead``），所以 ``submit_count`` 之和不会少算。一行最多
+    累计 ``DEDUPE_WINDOW`` 内的次数，因此会多算一些窗口外的——宁可多算，也不为此另建计数表。
     """
 
     if ip_hash is None:
@@ -154,7 +156,7 @@ def submit_lead(
             SiteLead.organization_name == organization_name,
             SiteLead.note == note,
             SiteLead.status.in_(DEDUPE_STATUSES),
-            SiteLead.last_submitted_at >= now - DEDUPE_WINDOW,
+            SiteLead.created_at >= now - DEDUPE_WINDOW,
         )
         .order_by(SiteLead.last_submitted_at.desc())
         .limit(1)

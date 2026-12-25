@@ -165,7 +165,7 @@ def test_logs_never_contain_the_email(client, monkeypatch, caplog):
 # ---------- 去重 ----------
 
 
-def test_identical_resubmission_within_30_days_merges_into_one_row(client, monkeypatch):
+def test_identical_resubmission_within_a_day_merges_into_one_row(client, monkeypatch):
     _enable(monkeypatch)
 
     _deploy(client, note="三门课")
@@ -224,8 +224,9 @@ def test_closed_or_old_applications_start_a_new_row(client, monkeypatch):
     with client.session_factory() as session:
         for lead in session.scalars(select(models.SiteLead)):
             lead.status = "new"
-            lead.last_submitted_at = utcnow() - timedelta(days=31)
-            lead.ip_hash = None
+            # 最近一次提交就在两小时前也不续期：合并期从首次提交算起。
+            lead.created_at = utcnow() - timedelta(days=1, minutes=1)
+            lead.last_submitted_at = utcnow() - timedelta(hours=2)
         session.commit()
 
     _trial(client)
@@ -259,6 +260,22 @@ def test_repeating_the_same_application_counts_toward_the_ip_limit(client, monke
     assert statuses == [202, 202, 202, 429, 429]
     (lead,) = _rows(client)
     assert lead.submit_count == 3
+
+
+def test_an_old_row_does_not_carry_its_count_into_a_new_submission(client, monkeypatch):
+    """几天前累计过多次的申请再提交一次，不能让同一网络的其他人被限流。"""
+
+    _enable(monkeypatch)
+    _trial(client)
+    with client.session_factory() as session:
+        lead = session.scalar(select(models.SiteLead))
+        lead.submit_count = 5
+        lead.created_at = lead.last_submitted_at = utcnow() - timedelta(days=3)
+        session.commit()
+
+    assert _trial(client).status_code == 202
+    assert _trial(client, email="colleague@example.cn").status_code == 202
+    assert sorted(lead.submit_count for lead in _rows(client)) == [1, 1, 5]
 
 
 def test_per_ip_daily_limit(client, monkeypatch):

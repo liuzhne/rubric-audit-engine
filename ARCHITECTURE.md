@@ -1561,7 +1561,7 @@ pending + 计划卡片 ──▶ taskBar / chipsFor / todoItems ──▶ 输入
    ├─ SITE_LEADS_ENABLED 为假 → 404 site_leads_disabled
    ├─ 蜜罐字段非空 → 202，静默丢弃
    ├─ 字段校验（逐字段中文提示，422）
-   └─ services/site_leads.submit_lead：按 ip_hash 每小时 / 每天限流（数提交次数）→ 30 天内同来源、同内容的重复提交合并 → 全站日上限 → 写 site_leads → 202
+   └─ services/site_leads.submit_lead：按 ip_hash 每小时 / 每天限流（数提交次数）→ 首次提交后 1 天内同来源、同内容的重复提交合并 → 全站日上限 → 写 site_leads → 202
 运维页 SiteLeadsCard（平台管理员）──GET / PATCH / DELETE /api/site/leads…──▶ 列表、改状态（handled_by / handled_at）、删除；改状态与删除写 audit_logs（不含邮箱）
 worker run_global_sweep ──▶ site_leads.purge_expired_if_due（work_runtime_state 的 site_leads_purge，每天最多一次）
 ```
@@ -2279,7 +2279,7 @@ post_with_retry(call_context=…, output_limit_fallback=…)
 
 ### 2026-12-25 机器人告警核实后的三项修复
 
-- **官网申请**：`services/site_leads.submit_lead` 的合并条件加上来源（`ip_hash`）、学校与备注都相同；命中只加 `submit_count`、刷新 `last_submitted_at`，不改内容、不改来源。不满足就另起一行。因此一行只属于一个来源，`_enforce_ip_limits` 对 `submit_count` 求和就是该来源的提交次数。计数在库里加一，并发提交不会少算。
+- **官网申请**：`services/site_leads.submit_lead` 的合并条件加上来源（`ip_hash`）、学校与备注都相同，合并期从 30 天缩短到首次提交后 1 天（按 `created_at` 算）；命中只加 `submit_count`、刷新 `last_submitted_at`，不改内容、不改来源。不满足就另起一行。因此一行只属于一个来源，`_enforce_ip_limits` 对 `submit_count` 求和就是该来源的提交次数。计数在库里加一，并发提交不会少算。
 - **表单解析**：FastAPI 先解析整个表单，再执行鉴权依赖，未登录的请求也会走到解析。上限由 Starlette 提供（1.3.1 起对 urlencoded 表单同样生效：字段数 1000、单个字段 1 MB），文件内容不受这个上限约束。`test_form_parsing_limits.py` 守住锁文件不被降回去。
 - **仓库边界**：`storage/*.sqlite-*` 不入库（L0 缓存的 WAL 旁路文件）。
 - 数据表、接口合同（OpenAPI 前后一致）与调用链走向不变，无迁移。
