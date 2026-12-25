@@ -89,8 +89,10 @@ def _retry_after(oldest: datetime | None, window: timedelta, now: datetime) -> i
 def _enforce_ip_limits(db: Session, ip_hash: str | None, now: datetime) -> None:
     """数的是提交次数，不是行数：重复提交合并进同一行，数行永远到不了上限。
 
-    一行只属于一个来源（见 ``submit_lead``），所以 ``submit_count`` 之和不会少算。一行最多
-    累计 ``DEDUPE_WINDOW`` 内的次数，因此会多算一些窗口外的——宁可多算，也不为此另建计数表。
+    现行规则写入的行只属于一个来源（见 ``submit_lead``），所以 ``submit_count`` 之和不会
+    少算。一行最多累计 ``DEDUPE_WINDOW`` 内的次数，因此会多算一些窗口外的——宁可多算，也不
+    为此另建计数表。旧规则跨来源合并过的行是例外：别的来源的次数会算到最后一个来源头上，
+    表里分不开，上线后最多影响两天。
     """
 
     if ip_hash is None:
