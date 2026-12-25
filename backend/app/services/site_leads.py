@@ -30,8 +30,10 @@ KINDS = ("trial", "deploy_assessment")
 STATUSES = ("new", "contacted", "closed", "spam")
 #: 申请来自哪张页面；访客不能自己填，按类型确定。
 SOURCE_PATHS = {"trial": "/", "deploy_assessment": "/about"}
-#: 同一类型、同一邮箱在这段时间内再次提交时合并进原记录，不新增一行。
-DEDUPE_WINDOW = timedelta(days=30)
+#: 首次提交后这段时间内，同一来源原样重复提交时合并进原记录，不新增一行。
+#: 从首次提交算起：按最近一次算，每天提交一次的行会一直续期，次数越积越多，再提交时
+#: 会把同一网络的其他人一起限流。
+DEDUPE_WINDOW = timedelta(days=1)
 #: 仍在跟进中的申请才合并；已结束或标为垃圾的，再来就是一条新申请。
 DEDUPE_STATUSES = ("new", "contacted")
 PURGE_STATE = "site_leads_purge"
@@ -85,6 +87,14 @@ def _retry_after(oldest: datetime | None, window: timedelta, now: datetime) -> i
 
 
 def _enforce_ip_limits(db: Session, ip_hash: str | None, now: datetime) -> None:
+    """数的是提交次数，不是行数：重复提交合并进同一行，数行永远到不了上限。
+
+    现行规则写入的行只属于一个来源（见 ``submit_lead``），所以 ``submit_count`` 之和不会
+    少算。一行最多累计 ``DEDUPE_WINDOW`` 内的次数，因此会多算一些窗口外的——宁可多算，也不
+    为此另建计数表。旧规则跨来源合并过的行是例外：别的来源的次数会算到最后一个来源头上，
+    表里分不开，上线后最多影响两天。
+    """
+
     if ip_hash is None:
         return
     for window, limit, code in (
@@ -93,7 +103,10 @@ def _enforce_ip_limits(db: Session, ip_hash: str | None, now: datetime) -> None:
     ):
         since = now - window
         count, oldest = db.execute(
-            select(func.count(SiteLead.id), func.min(SiteLead.last_submitted_at)).where(
+            select(
+                func.coalesce(func.sum(SiteLead.submit_count), 0),
+                func.min(SiteLead.last_submitted_at),
+            ).where(
                 SiteLead.ip_hash == ip_hash, SiteLead.last_submitted_at >= since
             )
         ).one()
@@ -124,9 +137,15 @@ def submit_lead(
     ip: str | None,
     now: datetime | None = None,
 ) -> SubmittedLead:
-    """写入或合并一条申请。调用方负责校验字段并提交事务。"""
+    """写入或合并一条申请。调用方负责校验字段并提交事务。
+
+    提交不需要登录，证明不了是同一个人，所以**从不改动已有申请的内容**：只有来源、学校与
+    备注都相同（双击、重试）才合并计数，其余一律另起一行，由管理员判断。
+    """
 
     now = now or utcnow()
+    organization_name = organization_name or None
+    note = note or None
     ip_hash = hash_ip(ip)
     _enforce_ip_limits(db, ip_hash, now)
 
@@ -135,28 +154,27 @@ def submit_lead(
         .where(
             SiteLead.kind == kind,
             SiteLead.email == email,
+            SiteLead.ip_hash == ip_hash,
+            SiteLead.organization_name == organization_name,
+            SiteLead.note == note,
             SiteLead.status.in_(DEDUPE_STATUSES),
-            SiteLead.last_submitted_at >= now - DEDUPE_WINDOW,
+            SiteLead.created_at >= now - DEDUPE_WINDOW,
         )
         .order_by(SiteLead.last_submitted_at.desc())
         .limit(1)
     )
     if existing is not None:
-        existing.submit_count += 1
+        # 在库里加一：并发请求各自读到旧值再写回，会少算次数、绕过限流。
+        existing.submit_count = SiteLead.submit_count + 1
         existing.last_submitted_at = now
-        existing.ip_hash = ip_hash
-        if organization_name:
-            existing.organization_name = organization_name
-        if note:
-            existing.note = note
         return SubmittedLead(existing, merged=True)
 
     _enforce_daily_limit(db, now)
     lead = SiteLead(
         kind=kind,
         email=email,
-        organization_name=organization_name or None,
-        note=note or None,
+        organization_name=organization_name,
+        note=note,
         source_path=SOURCE_PATHS[kind],
         status="new",
         submit_count=1,

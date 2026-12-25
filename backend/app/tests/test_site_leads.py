@@ -165,17 +165,48 @@ def test_logs_never_contain_the_email(client, monkeypatch, caplog):
 # ---------- 去重 ----------
 
 
-def test_resubmitting_within_30_days_merges_into_one_row(client, monkeypatch):
+def test_identical_resubmission_within_a_day_merges_into_one_row(client, monkeypatch):
     _enable(monkeypatch)
 
-    _deploy(client, organization="旧院系")
-    second = _deploy(client, organization="新院系", note="补充说明")
+    _deploy(client, note="三门课")
+    second = _deploy(client, note="三门课")
 
     assert second.status_code == 202
     (lead,) = _rows(client)
     assert lead.submit_count == 2
-    assert lead.organization_name == "新院系"
-    assert lead.note == "补充说明"
+
+
+def test_resubmission_never_changes_an_existing_application(client, monkeypatch):
+    """提交不登录，任何人都能填别人的邮箱：内容不同就另起一行，原来那行一个字不动。"""
+
+    _enable(monkeypatch)
+    _deploy(client, organization="某大学 计算机学院", note="三门课")
+
+    assert _deploy(client, organization="别的学校", note="三门课").status_code == 202
+    assert _deploy(client, organization="某大学 计算机学院", note="改过的备注").status_code == 202
+    assert _deploy(client, organization="某大学 计算机学院").status_code == 202
+
+    first, *others = _rows(client)
+    assert (first.organization_name, first.note, first.submit_count) == ("某大学 计算机学院", "三门课", 1)
+    assert [(lead.organization_name, lead.note) for lead in others] == [
+        ("别的学校", "三门课"),
+        ("某大学 计算机学院", "改过的备注"),
+        ("某大学 计算机学院", None),
+    ]
+
+
+def test_another_source_does_not_take_over_an_existing_row(client):
+    """合并时把行改挂到新来源，两个来源轮流提交就都数不满。"""
+
+    with client.session_factory() as session:
+        for ip in ("1.1.1.1", "2.2.2.2", "1.1.1.1"):
+            site_leads.submit_lead(
+                session, kind="trial", email="a@example.cn", organization_name=None, note=None, ip=ip
+            )
+            session.commit()
+
+    counts = {lead.ip_hash: lead.submit_count for lead in _rows(client)}
+    assert counts == {site_leads.hash_ip("1.1.1.1"): 2, site_leads.hash_ip("2.2.2.2"): 1}
 
 
 def test_closed_or_old_applications_start_a_new_row(client, monkeypatch):
@@ -193,8 +224,9 @@ def test_closed_or_old_applications_start_a_new_row(client, monkeypatch):
     with client.session_factory() as session:
         for lead in session.scalars(select(models.SiteLead)):
             lead.status = "new"
-            lead.last_submitted_at = utcnow() - timedelta(days=31)
-            lead.ip_hash = None
+            # 最近一次提交就在两小时前也不续期：合并期从首次提交算起。
+            lead.created_at = utcnow() - timedelta(days=1, minutes=1)
+            lead.last_submitted_at = utcnow() - timedelta(hours=2)
         session.commit()
 
     _trial(client)
@@ -216,6 +248,34 @@ def test_per_ip_hourly_limit_returns_429_with_retry_after(client, monkeypatch):
     assert response.json()["detail"]["code"] == "per_ip_hourly"
     assert 1 <= int(response.headers["Retry-After"]) <= 3600
     assert len(_rows(client)) == 2
+
+
+def test_repeating_the_same_application_counts_toward_the_ip_limit(client, monkeypatch):
+    """重复提交只更新同一行；按行数限流时，同一个邮箱可以无限次提交。"""
+
+    _enable(monkeypatch, SITE_LEADS_PER_IP_HOURLY=3)
+
+    statuses = [_trial(client).status_code for _ in range(5)]
+
+    assert statuses == [202, 202, 202, 429, 429]
+    (lead,) = _rows(client)
+    assert lead.submit_count == 3
+
+
+def test_an_old_row_does_not_carry_its_count_into_a_new_submission(client, monkeypatch):
+    """几天前累计过多次的申请再提交一次，不能让同一网络的其他人被限流。"""
+
+    _enable(monkeypatch)
+    _trial(client)
+    with client.session_factory() as session:
+        lead = session.scalar(select(models.SiteLead))
+        lead.submit_count = 5
+        lead.created_at = lead.last_submitted_at = utcnow() - timedelta(days=3)
+        session.commit()
+
+    assert _trial(client).status_code == 202
+    assert _trial(client, email="colleague@example.cn").status_code == 202
+    assert sorted(lead.submit_count for lead in _rows(client)) == [1, 1, 5]
 
 
 def test_per_ip_daily_limit(client, monkeypatch):
@@ -249,7 +309,7 @@ def test_global_daily_limit_caps_new_rows(client, monkeypatch, caplog):
     assert "site_lead_daily_limit_reached" in caplog.text
     # 已有申请再提交只是合并，不受日上限影响。
     with client.session_factory() as session:
-        session.scalar(select(models.SiteLead)).ip_hash = None
+        session.scalar(select(models.SiteLead)).ip_hash = site_leads.hash_ip("testclient")
         session.commit()
     assert _trial(client, email="c1@example.cn").status_code == 202
 
