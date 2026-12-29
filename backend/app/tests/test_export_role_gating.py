@@ -21,6 +21,10 @@ DATA_EXITS = (
     "report",
     "export_run_json",
     "write_sheet",
+    # 输出中心的批次文件。预览不写导出记录，但内容就是报告全文与成绩单，同样
+    # 只给能导出的人看。
+    "preview_batch_export",
+    "download_batch_export",
 )
 
 

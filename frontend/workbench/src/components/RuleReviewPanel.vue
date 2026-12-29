@@ -6,6 +6,7 @@
 import { computed } from "vue";
 
 import RuleCard from "@/components/RuleCard.vue";
+import { formatServerTime } from "@/lib/time.js";
 
 const props = defineProps({
   criterion: { type: Object, required: true },
@@ -47,7 +48,7 @@ const canExclude = computed(() => props.rules.length - rejected.value > 1);
             <p v-if="rule.mutex_group">互斥组：{{ rule.mutex_group }}，同组最多命中一档。</p>
             <p v-if="rule.cap_points != null">单条累计扣分上限 {{ Number(rule.cap_points) }} 分。</p>
             <p v-if="rule.origin?.group_cap_points != null">规则组上限 {{ Number(rule.origin.group_cap_points) }} 分；同组最多命中一档。</p>
-            <p v-if="rule.reviewed_at">确认人 {{ rule.reviewed_by }} · {{ rule.reviewed_at }}</p>
+            <p v-if="rule.reviewed_at">确认人 {{ rule.reviewed_by }} · {{ formatServerTime(rule.reviewed_at) }}</p>
             <p v-if="rule.origin?.generation_fingerprint">生成记录：{{ rule.origin.generation_metadata?.model_name }} · {{ rule.origin.generation_fingerprint }}</p>
           </details>
         </template>

@@ -1,3 +1,5 @@
+import { serverTimeMs } from "./time.js";
+
 export const ACTIVE_JOB_STATUSES = new Set(["queued", "running", "cancel_requested"]);
 
 const LABELS = {
@@ -30,7 +32,8 @@ export function lastHeartbeat(job) {
   const values = [job?.heartbeat_at, ...(job?.items || []).filter((item) => item.status === "running").map((item) => item.heartbeat_at)]
     .filter(Boolean);
   if (!values.length) return null;
-  return values.reduce((latest, value) => (Date.parse(`${value}Z`) > Date.parse(`${latest}Z`) ? value : latest));
+  const at = (/** @type {string} */ value) => serverTimeMs(value) ?? -Infinity;
+  return values.reduce((latest, value) => (at(value) > at(latest) ? value : latest));
 }
 
 export function itemStatusLabel(status) {

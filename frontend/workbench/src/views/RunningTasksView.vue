@@ -5,6 +5,7 @@ import { RouterLink } from "vue-router";
 import { api, StaleContextError } from "@/api/client.js";
 import { createVisiblePoller } from "@/lib/polling.js";
 import { ACTIVE_JOB_STATUSES, jobPercent, jobStatusLabel, lastHeartbeat } from "@/lib/score-jobs.js";
+import { formatServerTime as formatTime } from "@/lib/time.js";
 
 const jobs = ref([]);
 const batches = ref([]);
@@ -15,12 +16,6 @@ const poller = createVisiblePoller(() => load({ quiet: true }), 5000);
 
 const batchById = computed(() => Object.fromEntries(batches.value.map((item) => [item.id, item])));
 const activeTotal = computed(() => jobs.value.filter((job) => ACTIVE_JOB_STATUSES.has(job.status)).length);
-
-function formatTime(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("zh-CN");
-}
 
 async function load({ quiet = false } = {}) {
   if (!quiet) loading.value = true;

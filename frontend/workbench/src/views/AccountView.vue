@@ -4,6 +4,7 @@ import { computed, onMounted, reactive, ref } from "vue";
 import { api, ApiError, StaleContextError } from "@/api/client.js";
 import { useAnchorHighlight } from "@/lib/anchor-highlight.js";
 import { thinkingNotice } from "@/lib/connection-thinking.js";
+import { formatServerTime as formatTime } from "@/lib/time.js";
 import {
   CLAUDE_PROTOCOL,
   EFFORT_CHOICES,
@@ -391,12 +392,6 @@ async function copySecret(value) {
     // 非安全上下文或权限被拒；提示用户手动复制，不降级到任何日志输出。
     copyState.value = "failed";
   }
-}
-
-function formatTime(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("zh-CN");
 }
 
 function statusChip(status) {

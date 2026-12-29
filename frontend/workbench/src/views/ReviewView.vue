@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 
 import { materialCode } from "@/lib/document-types.js";
+import { formatServerTime as formatTime } from "@/lib/time.js";
 import { useBatchesStore } from "@/stores/batches.js";
 import { useReviewStore } from "@/stores/review.js";
 
@@ -44,12 +45,6 @@ const confirmedPercent = computed(() => {
   if (!stats?.total_items) return "0%";
   return `${Math.round((stats.confirmed_items / stats.total_items) * 100)}%`;
 });
-
-function formatTime(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("zh-CN");
-}
 
 async function refresh(batchId) {
   if (!batchId) return;

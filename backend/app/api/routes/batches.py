@@ -48,6 +48,7 @@ from backend.app.services.batches import results as batch_results
 from backend.app.services.batches import get_batch_summary
 from backend.app.services.batches import review_accept
 from backend.app.services.batches import exports
+from backend.app.services.batches import export_files
 from backend.app.services.batches import review_queue
 from backend.app.services.papers import precheck
 from backend.app.services.batches import review_stats
@@ -535,6 +536,16 @@ def create_export_event(
     # 成员都能写导出审计——包括把一次成功标记成失败并附上任意原因。审计记录
     # 能被随手改写，它就不再是审计。
     require_organization_role(principal, "org_admin", "teacher")
+    if payload.channel in export_files.FILE_CHANNELS:
+        # 文件通道的导出记录只由下载接口在真正产出文件时写入（POST
+        # /batches/{id}/exports/{channel}）。这里还接受的话，发布前打开、还没拿到
+        # 新响应的旧页面，第一次点「生成」就会再写出一条没有文件的「已生成」——
+        # 正是这次修掉的缺陷。旧页面会原样显示这句说明，响应头里的新契约版本也
+        # 会让它在下一次操作前刷新。Sheets 不产出文件，仍走这里。
+        raise HTTPException(
+            status_code=410,
+            detail="输出中心已更新：文件改为直接下载。请刷新页面后重新导出。",
+        )
     selection = select_current_results(db, batch)
     if selection.revision != payload.result_revision:
         raise HTTPException(status_code=409, detail="批次结果已更新，请刷新后重试。")

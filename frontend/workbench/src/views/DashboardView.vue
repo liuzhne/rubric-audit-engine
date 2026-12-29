@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 
 import { api, StaleContextError } from "@/api/client.js";
+import { formatServerTime as formatTime } from "@/lib/time.js";
 import { useBatchesStore } from "@/stores/batches.js";
 import { stageLabel, stageTone } from "@/stores/stages.js";
 
@@ -60,12 +61,6 @@ function toneClass(code) {
 
 function percent(ratio) {
   return ratio === null || ratio === undefined ? null : `${Math.round(ratio * 100)}%`;
-}
-
-function formatTime(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("zh-CN");
 }
 
 onMounted(async () => {

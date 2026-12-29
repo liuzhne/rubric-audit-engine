@@ -7,6 +7,8 @@
  * 这里只放界面要的推导：步骤对应哪个视图、步骤条、标签放得下几个、任务条、建议问题、待办、会话列表的一行说明。
  */
 
+import { parseServerTime } from "./time.js";
+
 /**
  * 计划步骤（后端 `assistant/plan.STEPS` 的键）→ 步骤条上的短名、视图标题与说明、用哪个视图。
  * 选文件、上传预检、确认开始共用“待评分文件”视图。
@@ -377,16 +379,8 @@ export function conversationMeta(item, now = new Date()) {
   return [head, when].filter(Boolean).join(" · ");
 }
 
-/**
- * 后端返回不带时区的 UTC 时间；按 UTC 解析。
- * @param {string | null | undefined} value
- */
-export function parseServerTime(value) {
-  const raw = String(value || "");
-  if (!raw) return null;
-  const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(raw) ? raw : `${raw}Z`);
-  return Number.isNaN(date.getTime()) ? null : date;
-}
+// 服务端时间的解析挪到了 `lib/time.js`（各页共用）；这里保留同名导出，旧的引用不用改。
+export { parseServerTime };
 
 /**
  * “10:21”。

@@ -19,6 +19,8 @@ storage/reports/*
 storage/exports/*
 storage/eval/*
 storage/*.sqlite
+# WAL 模式的旁路文件（-wal / -shm / -journal）里同样有论文原文。
+storage/*.sqlite-*
 # Document snapshots hold full paper text and student PII; never commit them.
 storage/document_snapshots/
 !storage/uploads/.gitkeep

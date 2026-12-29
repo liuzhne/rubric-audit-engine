@@ -34,7 +34,8 @@ def _post(client, batch_id, revision, **extra):
     return client.post(
         "/api/batches/%s/export-events" % batch_id,
         json={
-            "channel": "xlsx",
+            # 文件通道的记录只由下载接口写（这里会返回 410），状态流转用 Sheets 测。
+            "channel": "sheets",
             "scope": "batch",
             "result_revision": revision,
             **extra,

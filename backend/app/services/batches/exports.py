@@ -24,6 +24,7 @@ from backend.app.db.models import Paper
 from backend.app.db.models import ScoreItem
 from backend.app.db.models import ScoringRun
 from backend.app.db.models import SpreadsheetWriteLog
+from backend.app.db.models import User
 from backend.app.services.batches.results import select_current_results
 from backend.app.services.batches.review_stats import build_review_stats
 
@@ -140,10 +141,25 @@ def _legacy_entries(session, batch_id, backfilled):
     ]
 
 
+def _actor_names(session, actor_ids):
+    """操作人显示名。历史里直接摆用户 id，读的人认不出是谁。"""
+
+    ids = {actor_id for actor_id in actor_ids if actor_id}
+    if not ids:
+        return {}
+    return {
+        user_id: display_name or username
+        for user_id, display_name, username in session.execute(
+            select(User.id, User.display_name, User.username).where(User.id.in_(ids))
+        )
+    }
+
+
 def _event_entries(session, batch_id):
     rows = session.scalars(
         select(ExportEvent).where(ExportEvent.grading_batch_id == batch_id)
     ).all()
+    names = _actor_names(session, [event.actor_id for event in rows])
     return [
         {
             "id": event.id,
@@ -155,7 +171,8 @@ def _event_entries(session, batch_id):
             "scoring_run_id": None,
             "status": event.status,
             "actor_id": event.actor_id,
-            "actor_display": event.actor_id or "未知",
+            # 用户已被删除时退回 id：有 id 至少还能对账，「未知」只留给真的没记的。
+            "actor_display": names.get(event.actor_id) or event.actor_id or "未知",
             "result_revision": event.result_revision,
             "error_message": event.error_message,
             "created_at": event.created_at,

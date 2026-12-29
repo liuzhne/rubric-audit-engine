@@ -205,14 +205,37 @@ def test_new_events_record_the_real_operator(client):
 
     created = client.post(
         f"/api/batches/{batch_id}/export-events",
-        json={"channel": "html_report", "scope": "batch", "result_revision": revision},
+        json={"channel": "sheets", "scope": "batch", "result_revision": revision},
     )
 
     assert created.status_code == 201
     entry = client.get(f"/api/batches/{batch_id}/export-history").json()["entries"][0]
     assert entry["source"] == "export_event"
     assert entry["actor_id"]
-    assert entry["channel"] == "html_report"
+    assert entry["channel"] == "sheets"
+
+
+def test_file_channels_can_no_longer_be_recorded_without_a_file(client):
+    """文件通道的记录只由下载接口在产出文件时写入。
+
+    旧页面（发布前打开、还没拿到新响应）第一次点「生成」仍会调这里：接受的话，就会
+    再写出一条没有文件的「已生成」——这次修掉的正是它。410 的说明旧页面会原样显示。
+    """
+    batch_id, _ = _seed_run(client)
+    revision = client.get(f"/api/batches/{batch_id}/export-precheck").json()[
+        "result_revision"
+    ]
+
+    for channel in ("html_report", "xlsx", "json"):
+        response = client.post(
+            f"/api/batches/{batch_id}/export-events",
+            json={"channel": channel, "scope": "batch", "result_revision": revision},
+        )
+        assert response.status_code == 410, channel
+        assert "刷新页面" in response.json()["detail"]
+
+    entries = client.get(f"/api/batches/{batch_id}/export-history").json()["entries"]
+    assert [e for e in entries if e["source"] == "export_event"] == []
 
 
 def test_generated_is_not_reported_as_downloaded(client):
@@ -224,7 +247,7 @@ def test_generated_is_not_reported_as_downloaded(client):
 
     body = client.post(
         f"/api/batches/{batch_id}/export-events",
-        json={"channel": "xlsx", "scope": "batch", "result_revision": revision},
+        json={"channel": "sheets", "scope": "batch", "result_revision": revision},
     ).json()
 
     assert body["status"] == "generated"
@@ -236,7 +259,7 @@ def test_export_event_rejects_a_stale_result_revision(client):
 
     response = client.post(
         f"/api/batches/{batch_id}/export-events",
-        json={"channel": "xlsx", "scope": "batch", "result_revision": "0" * 64},
+        json={"channel": "sheets", "scope": "batch", "result_revision": "0" * 64},
     )
 
     assert response.status_code == 409

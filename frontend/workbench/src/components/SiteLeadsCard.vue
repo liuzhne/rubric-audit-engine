@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 
 import { api, StaleContextError } from "@/api/client.js";
+import { formatServerTime } from "@/lib/time.js";
 
 /**
  * 运维页「官网申请」：官网提交的试用与部署评估申请（docs/官网申请落库改造方案.md §3）。
@@ -90,8 +91,7 @@ async function remove(lead) {
 }
 
 function formatTime(value) {
-  const date = new Date(`${value}Z`);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("zh-CN");
+  return formatServerTime(value, value);
 }
 
 function mailtoFor(lead) {
